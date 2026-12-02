@@ -342,3 +342,14 @@ h2, h3, p { margin: 0; }
 .guide blockquote.callout-note .callout-title, .guide blockquote.callout-tip .callout-title, .guide blockquote.callout-important .callout-title { color: var(--blue); }
 .guide .callout-tip .callout-title::before, .guide .callout-note .callout-title::before { content: ""; }
 
+/* The check of a unit. */
+.check-what { color: var(--mid); line-height: 1.5; max-width: 78ch; margin-bottom: 12px; }
+.check .outcome { margin-top: 14px; }
+.check details.log { margin-top: 10px; }
+.findings { list-style: none; padding-left: 0 !important; display: flex; flex-direction: column; gap: 8px; }
+.findings li { border-left: 3px solid var(--line); padding-left: 10px; color: var(--text); line-height: 1.45; }
+.findings li[data-tone="red"] { border-left-color: var(--red); }
+.findings li[data-tone="amber"] { border-left-color: var(--amber); }
+.findings li[data-tone="red"] strong { color: var(--red); }
+.findings li[data-tone="amber"] strong { color: var(--amber); }
+.findings .hint { display: block; color: var(--mid); font-size: 0.88rem; margin-top: 2px; }

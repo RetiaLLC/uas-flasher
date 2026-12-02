@@ -4,6 +4,7 @@
 //   node tools/board_run.mjs look  --device /dev/cu.usbmodem1101
 //   node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role master
 //   node tools/board_run.mjs flash --device /dev/ttyACM0 --role rid --yes other-board
+//   node tools/board_run.mjs check --device /dev/cu.usbmodem1101 [--all] [--json FILE]
 //
 // A browser asks a person to pick the port; here the device is named. Everything
 // after that is the page's code as the browser runs it: site/js/direct.js with
@@ -21,10 +22,12 @@
 //                          (default: the Seeed XIAO's build, as on the page)
 //
 // `look` writes nothing: it opens the port, asks the board what it is, and says what it heard.
+// `check` writes nothing either: it runs the page's check of a unit through the master on the device
+// (site/js/vet.js). Ends with status 1 when a check fails. --all lists the checks that passed too.
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeSerial } from "./node_serial.mjs";
@@ -49,7 +52,7 @@ function args(argv) {
 
 const opt = args(process.argv.slice(2));
 const action = opt._[0];
-if (!["look", "flash"].includes(action) || !opt.device || (action === "flash" && !BOARDS[opt.role])) {
+if (!["look", "flash", "check"].includes(action) || !opt.device || (action === "flash" && !BOARDS[opt.role])) {
   console.error(readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").filter((l) => l.startsWith("//")).map((l) => l.slice(3)).join("\n"));
   process.exit(2);
 }
@@ -82,6 +85,22 @@ try {
     for (const line of io.lines.slice(0, 6)) say("  heard: " + line.slice(0, 150));
     await io.close();
     await finish(0);
+  }
+
+  if (action === "check") {
+    // The page's check of a unit, through the master on this device (site/js/vet.js).
+    const { MasterLink } = await import(join(SITE, "js/north.js"));
+    const { checkUnit } = await import(join(SITE, "js/vet.js"));
+    const { io, who } = await look(port);
+    if (who.role !== "master") throw new Error("this is not a master: " + (who.role ?? "nothing that names a firmware"));
+    const link = new MasterLink(io);
+    const report = await checkUnit({ link, hooks: { step: (key, state, detail) => { if (state !== "run" || detail) say(`STEP ${key}: ${state}${detail ? "  " + detail : ""}`); } } });
+    for (const c of report.checks) if (c.verdict !== "pass" || opt.all) say(`  ${c.verdict.toUpperCase().padEnd(5)} ${c.key}: ${c.text}${c.hint ? "\n            -> " + c.hint : ""}`);
+    say(`${report.verdict}: ${report.checks.length} checks, ${report.fails} failed, ${report.warns} to look at; master ${report.master}; pins ${report.pinsChecked ? "tested" : "not tested"}`);
+    if (opt.json) writeFileSync(opt.json, JSON.stringify(report, null, 1));
+    link.close();
+    await io.close();
+    await finish(report.verdict === "FAIL" ? 1 : 0);
   }
 
   const catalog = JSON.parse(readFileSync(join(SITE, "catalog.json"), "utf8"));

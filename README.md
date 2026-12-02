@@ -14,6 +14,23 @@ Add `?demo` to the address to try the page with pretend boards and nothing plugg
 | A sensor, through the master | The master's USB-C | The page hands the sensor's application to the master, which writes it over the two wires of the sensor link. Offered only when the master says it can, which no released master does yet |
 | A sensor, directly | That sensor's USB-C | The page sends the sensor's own loader command, writes, and leaves with the watchdog |
 
+## Checking a unit
+
+CHECK THE UNIT, with the master on the cable, says whether a finished unit is whole. It writes nothing and nothing transmits.
+
+| Step | What it looks at | Needs |
+| --- | --- | --- |
+| The master | Its firmware, its battery, its memory card | Any master |
+| Both sensors linked | Port A runs RF sensor firmware and port B Remote ID sensor firmware, and neither restarted for want of supply | Any master |
+| Both sensors reporting | Each port's count of records rises while the page watches; damaged lines, lost records, faults | Any master; the count since master 0.13 |
+| The 868 MHz radio | The Remote ID sensor names its SX1262 | Any master |
+| Each sensor's pins | Pins that float or are held, solder bridges between neighbouring pads of the XIAO's header and of the radio module, whether the radio has its supply, and the radio's own identity read over SPI by hand | A master whose capabilities name `flash_regs`: 0.14.2 or later |
+| Both sensors running again | Each sensor that was taken into its loader is back | |
+
+The pin test is `tools/pin_vet.py` of the firmware's repository in a browser (`master/README.md` there, "A register session"): the master takes a sensor into its ROM loader and the page reads and writes the registers of its pins. It ends PASS, CHECK (nothing failed, something needs a look, or the pins could not be tested) or FAIL, and each finding says where on the board to look.
+
+> **State, 3 Dec 2026.** No release on the page has a master that can test pins: the recommended one is 0.12.0, so on a unit flashed from here the pin steps say so and the check ends with CHECK at best. The check's code ran from a terminal (`node tools/board_run.mjs check`) against one real unit with a bench build of the master that can: the master, port, reporting and radio steps and the RF sensor's 16 pin checks ran and passed; the Remote ID sensor's pin test was cut off when the board was restarted by someone else, and has not run from this code on hardware. The same steps in the firmware repository's Python tool ran on two units that day, on both ports. In Chrome the check has run only against the pretend boards (`?demo`: "A master that can test its sensors' pins" and "A unit with two soldering faults").
+
 ## What is here
 
 | Path | What |
@@ -22,6 +39,7 @@ Add `?demo` to the address to try the page with pretend boards and nothing plugg
 | `site/app.js` | What a person sees and presses |
 | `site/js/direct.js` | A board through its own USB socket |
 | `site/js/north.js` | The master's stream on USB, and a sensor through the master |
+| `site/js/vet.js` | Checking a unit through its master: what it says of itself and its sensors, and each sensor's pins looked at in its ROM loader |
 | `site/js/port.js` | The guard that holds DTR and RTS back; text lines on a port; finding a board again after it restarts |
 | `site/js/identify.js`, `boards.js` | Asking a board what it is; what the page knows of each board |
 | `site/js/image.js`, `bytes.js`, `catalog.js` | Reading a firmware file's own headers; checksums; the catalog and its files, checked again in the browser |

@@ -21,6 +21,7 @@ const pickedKey = (role) => {
 const firstBuild = (role) => { const k = pickedKey(role); return k ? state.release.boards[k] : null; };
 import { DIRECT_STEPS, FlashError, flashDirect, look } from "./js/direct.js";
 import { LEFT, MasterLink, THROUGH_STEPS, ThroughError, flashThroughMaster } from "./js/north.js";
+import { UNIT_STEPS, checkUnit } from "./js/vet.js";
 
 const $ = (id) => document.getElementById(id);
 const demo = new URLSearchParams(location.search).has("demo");
@@ -38,6 +39,7 @@ const state = {
   wipe: false,
   pick: {},         // role -> the build key picked in the card's board drop-down
   pickFrom: {},     // role -> "sensor" when the pick follows what a connected sensor reports
+  check: null,      // what the last check of a unit found, until another board is connected
 };
 
 function el(tag, props = {}, ...children) {
@@ -273,8 +275,76 @@ function renderUnit() {
   $("disconnect").disabled = state.busy;
 }
 
+// --- the check of a unit ---------------------------------------------------------
+const VERDICT = {
+  PASS: ["green", "PASS", "Nothing is wrong with this unit as far as the page can tell."],
+  CHECK: ["amber", "CHECK", "Nothing failed, but something needs a look."],
+  FAIL: ["red", "FAIL", "Something is wrong with this unit."],
+};
+
+/** The checks that need a person's eye, as a list: what was found, and where to look. */
+function findings(report) {
+  // The line that only counts a port's failed pin checks is left out: the checks themselves are listed.
+  const rows = report.checks.filter((c) => (c.verdict === "fail" || c.verdict === "warn") && !(c.key.startsWith("pins-") && / pin checks failed\.$/.test(c.text)));
+  return rows.map((c) => el("li", { "data-tone": c.verdict === "fail" ? "red" : "amber" },
+    el("strong", { text: c.verdict === "fail" ? "FAILED " : "CHECK " }), c.text, c.hint ? el("span", { class: "hint", text: c.hint }) : null));
+}
+
+function renderCheck() {
+  const c = state.conn;
+  const master = !!(c && c.who.role === "master");
+  const canPins = master && (c.who.caps ?? []).includes("flash_regs");
+  const go = el("button", { class: "btn btn-main", type: "button", disabled: state.busy || !master, text: "CHECK THE UNIT" });
+  go.addEventListener("click", checkNow);
+  const nodes = [
+    el("p", { class: "check-what", text: "Checks a finished unit through the master's USB-C port: that both sensors are linked and reporting, that each has the right firmware, and that the 868 MHz radio answers. With master 0.14.2 or later it also tests each sensor's pins for solder bridges and loose joints, and reads the radio's identity by hand. Nothing is written, and nothing transmits." }),
+    el("div", { class: "card-actions" }, go),
+  ];
+  if (!master) nodes.push(el("p", { class: "why", text: "Connect the master first." }));
+  else if (!canPins) nodes.push(el("p", { class: "why", text: `Master firmware ${c.who.version} can't test the sensors' pins, so that part is left out. The sensors stop listening for about 25 seconds during the pin test on a master that can.` }));
+  else nodes.push(el("p", { class: "why", text: "During the pin test each sensor stops listening for about 15 seconds, and then restarts." }));
+  if (state.check) {
+    const [tone, word, line] = VERDICT[state.check.verdict];
+    const all = el("details", { class: "log" }, el("summary", { text: `ALL ${state.check.checks.length} CHECKS` }),
+      el("pre", { text: state.check.checks.map((k) => `${k.verdict.toUpperCase().padEnd(5)} ${k.key.padEnd(16)} ${k.text}${k.hint ? "\n      -> " + k.hint : ""}`).join("\n") }));
+    nodes.push(el("div", { class: "outcome", "data-tone": tone },
+      el("p", {}, el("strong", { text: word + ". " }), line, ` Master ${state.check.master}, checked at ${state.check.at}.`),
+      state.check.pinsChecked ? null : el("p", { text: "The sensors' pins weren't tested: this master's firmware can't." }),
+      findings(state.check).length ? el("ul", { class: "findings" }, findings(state.check)) : null), all);
+  }
+  $("check-body").replaceChildren(...nodes);
+}
+
+async function checkNow() {
+  const c = state.conn;
+  if (state.busy || !c || !c.link) return;
+  setBusy(true, "CHECKING", "Checking the unit through the master.");
+  renderCheck();
+  sheet.open("CHECKING THE UNIT", "Through the master. Nothing is written, and nothing transmits.", UNIT_STEPS);
+  try {
+    const report = await checkUnit({ link: c.link, hooks: { step: (key, s, detail) => sheet.step(key, s, detail), log: (t) => sheet.log(t) } });
+    report.at = new Date().toLocaleTimeString();
+    state.check = report;
+    try { await refreshMaster(); } catch { /* the master may have gone */ }
+    const [tone, word, line] = VERDICT[report.verdict];
+    const list = findings(report);
+    sheet.finish(tone, word, [
+      el("p", {}, el("strong", { text: line })),
+      report.pinsChecked ? null : el("p", { text: "The sensors' pins weren't tested: this master's firmware can't. Master 0.14.2 or later can." }),
+      list.length ? el("ul", { class: "findings" }, list) : null,
+    ].filter(Boolean), report.verdict === "PASS" ? null : () => { sheet.close(); checkNow(); });
+  } catch (e) {
+    try { await refreshMaster(); } catch { /* the master may have gone */ }
+    sheet.finish("red", "NOT RUN", [el("p", {}, el("strong", { text: e && e.message ? e.message : String(e) })), el("p", { text: "The check didn't finish. If a sensor shows as DOWN, switch the unit off and on." })],
+      () => { sheet.close(); checkNow(); });
+  }
+  state.busy = false;
+  render();
+}
+
 function render() {
   renderUnit();
+  renderCheck();
   heroFromConnection();
 }
 
@@ -309,6 +379,7 @@ async function drop() {
   const c = state.conn;
   state.conn = null;
   state.seen = {};
+  state.check = null;
   if (c) {
     if (c.link) c.link.close();
     try { await c.io.close(); } catch { /* gone already */ }
@@ -714,6 +785,14 @@ async function pretend() {
   const rfB = new sim.PretendBoard({ kind: "xiao", image: await mk("widscan58", "c9dfff6", 6), ...opts });
   const ridB = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.0", 7), ...opts });
   const masterB = serial.add(sim.wire(new sim.PretendBoard({ name: "A master that can flash its sensors", kind: "master", image: await mk("uas_detector_master", "0.13.0", 8), mac: [0x10, 0xbd, 0xa3, 0x00, 0x0b, 0x01], ...opts }), { a: rfB, b: ridB }));
+  const rfC = new sim.PretendBoard({ kind: "xiao", image: await mk("widscan58", "6da55bc", 9), ...opts });
+  const ridC = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.4", 10), ...opts });
+  const masterC = serial.add(sim.wire(new sim.PretendBoard({ name: "A master that can test its sensors' pins", kind: "master", image: await mk("uas_detector_master", "0.14.2", 11), mac: [0x10, 0xbd, 0xa3, 0x00, 0x0e, 0x01], ...opts }), { a: rfC, b: ridC }));
+  masterC.cardState = "logging";
+  const rfD = new sim.PretendBoard({ kind: "xiao", image: await mk("widscan58", "6da55bc", 12), pins: new sim.PretendPins({ radio: "none", bridges: [[23, 24]] }), ...opts });
+  const ridD = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.4", 13), pins: new sim.PretendPins({ radio: "unpowered" }), ...opts });
+  const masterD = serial.add(sim.wire(new sim.PretendBoard({ name: "A unit with two soldering faults", kind: "master", image: await mk("uas_detector_master", "0.14.2", 14), mac: [0x10, 0xbd, 0xa3, 0x00, 0x0f, 0x01], ...opts }), { a: rfD, b: ridD }));
+  masterD.cardState = "logging";
   const blank = serial.add(new sim.PretendBoard({ name: "A blank XIAO in its loader", kind: "xiao", image: null, inLoader: true, mac: [0x10, 0xbd, 0xa3, 0x00, 0x0c, 0x01], ...opts }));
   const fresh = serial.add(new sim.PretendBoard({ name: "A new master from the factory", kind: "master", image: null, foreign: true, mac: [0x10, 0xbd, 0xa3, 0x00, 0x0d, 0x01], ...opts }));
   const about = new Map([
@@ -721,10 +800,12 @@ async function pretend() {
     [ridA, "Firmware 0.7.0, chip revision 1.0"],
     [rfA, "Firmware c9dfff6, chip revision 1.0"],
     [masterB, "Firmware 0.13.0, which can update sensors, with sensors on both ports"],
+    [masterC, "Firmware 0.14.2, with sensors on both ports and nothing wrong"],
+    [masterD, "Firmware 0.14.2. Its 868 MHz radio has no power, and two pins of the RF sensor are bridged"],
     [blank, "No firmware, as when you hold BOOT while connecting it"],
     [fresh, "Runs the manufacturer's firmware"],
   ]);
-  const order = [masterA, fresh, ridA, rfA, masterB, blank];
+  const order = [masterA, fresh, ridA, rfA, masterB, masterC, masterD, blank];
   serial.choose = (boards) => new Promise((resolve) => {
     const list = $("chooser-list");
     const close = (board) => { $("chooser").hidden = true; resolve(board); };

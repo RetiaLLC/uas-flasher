@@ -131,6 +131,98 @@ function versionAtLeast(version, want) {
 }
 
 /** The look-alike of a SerialPort. One exists for each time a board appears on USB. */
+/**
+ * A sensor's header pins and what is soldered to them, for the pin check: the chip's pin multiplexer and GPIO
+ * block as the ROM loader's register commands see them, a radio that answers on SPI, and solder bridges.
+ *   radio    "ok" (an SX1262 that answers), "unpowered" (fitted, without its 3.3 V) or "none" (a bare XIAO)
+ *   bridges  pairs of chip pins that are shorted together, as [[8, 9]]
+ *   open     chip pins whose joint to the radio is open, as [23]
+ */
+export class PretendPins {
+  constructor({ radio = "none", bridges = [], open = [] } = {}) {
+    this.radio = radio;
+    this.bridges = bridges;
+    this.open = new Set(open);
+    this.mux = {};
+    this.en = 0;
+    this.out = 0;
+    this.sx = { cs: 1, clk: 0, bit: 0, inByte: 0, bytes: [], outByte: 0, miso: 0 };
+  }
+  _group(pin) {
+    const seen = new Set([pin]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [a, b] of this.bridges) {
+        if (seen.has(a) !== seen.has(b)) { seen.add(a); seen.add(b); grew = true; }
+      }
+    }
+    return [...seen];
+  }
+  _wired(pin) { return this.radio !== "none" && !this.open.has(pin); }
+  /** What the radio itself puts on a pin: 0, 1, or null when it leaves the pin alone. */
+  _radioDrives(pin) {
+    if (!this._wired(pin)) return null;
+    if (this.radio === "unpowered") return pin === 7 || pin === 9 ? 0 : null;   // clamped through its protection diodes
+    if (pin === 7) return this._resetHeld() ? 1 : 0;                              // BUSY
+    if (pin === 9) return !this._resetHeld() && this._cs() === 0 ? this.sx.miso : null;   // MISO, while it is selected and out of its reset
+    return null;
+  }
+  _cs() { return this._wired(23) ? this._level(23, false) : 1; }   // what the radio sees on its CS pad: its own pull-up when the joint is open
+  _resetHeld() { return this._wired(25) && this._group(25).some((p) => (this.en >>> p) & 1 && !((this.out >>> p) & 1)); }
+  _level(pin, withRadio = true) {
+    const group = this._group(pin);
+    for (const p of group) if ((this.en >>> p) & 1) return (this.out >>> p) & 1;
+    if (withRadio) for (const p of group) { const d = this._radioDrives(p); if (d !== null) return d; }
+    for (const p of group) {                      // the module's own weak pulls: CS up, CLK and MOSI down (measured on one unit)
+      if (!this._wired(p)) continue;
+      if (p === 23) return 1;
+      if (p === 8 || p === 10) return 0;
+    }
+    for (const p of [pin, ...group]) {
+      const m = this.mux[p] ?? 0;
+      if (m & (1 << 8)) return 1;
+      if (m & (1 << 7)) return 0;
+    }
+    return 0;
+  }
+  _edges() {
+    if (this.radio !== "ok") return;
+    const x = this.sx;
+    const cs = this._cs(), clk = this._level(8, false), mosi = this._level(10, false);
+    if (this._resetHeld()) { x.cs = cs; x.clk = clk; x.bytes = []; x.bit = 0; return; }
+    if (x.cs === 1 && cs === 0) { x.bytes = []; x.bit = 0; x.inByte = 0; x.outByte = 0x2a; x.miso = 0; }
+    if (cs === 0 && this._wired(8) && this._wired(10)) {
+      if (x.clk === 0 && clk === 1) x.inByte = ((x.inByte << 1) | mosi) & 0xff;
+      if (x.clk === 1 && clk === 0) {
+        if (++x.bit === 8) {
+          x.bytes.push(x.inByte); x.inByte = 0; x.bit = 0;
+          const n = x.bytes.length;
+          x.outByte = x.bytes[0] === 0x1d && n >= 4
+            ? ("SX1261 V2D 2D02".charCodeAt(((x.bytes[1] << 8) | x.bytes[2]) + (n - 4) - 0x0320) || 0)
+            : 0x2a;
+        }
+        x.miso = (x.outByte >> (7 - x.bit)) & 1;
+      }
+    }
+    x.cs = cs; x.clk = clk;
+  }
+  write(addr, value, mask) {
+    const bits = (value & mask) >>> 0;
+    if (addr === 0x60091008) this.out = (this.out | bits) >>> 0;
+    else if (addr === 0x6009100c) this.out = (this.out & ~bits) >>> 0;
+    else if (addr === 0x60091038) this.en = (this.en | bits) >>> 0;
+    else if (addr === 0x6009103c) this.en = (this.en & ~bits) >>> 0;
+    else if (addr >= 0x60090000 && addr < 0x60090070) { const n = (addr - 0x60090000) / 4; this.mux[n] = (((this.mux[n] ?? 0) & ~mask) | bits) >>> 0; }
+    this._edges();
+  }
+  read(addr) {
+    if (addr !== 0x60091064) return 0;
+    let v = 0;
+    for (let p = 0; p < 28; p++) v |= this._level(p) << p;
+    return v >>> 0;
+  }
+}
+
 class PretendPort extends EventTarget {
   constructor(board) {
     super();
@@ -257,7 +349,7 @@ export class PretendSerial extends EventTarget {
  */
 export class PretendBoard {
   constructor({ name, kind = "xiao", image = null, mac = null, pace = 0, awayMs = 60, sameObject = false, keepsUsb = kind === "master",
-                inLoader = false, deafToPlain = false, git = "abc1234", foreign = false, mutes = kind === "master", sensorBoard = "xiao_esp32c5" } = {}) {
+                inLoader = false, deafToPlain = false, git = "abc1234", foreign = false, mutes = kind === "master", sensorBoard = "xiao_esp32c5", pins = null } = {}) {
     this.name = name ?? kind;
     this.kind = kind;
     this.flashBytes = kind === "master" ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
@@ -286,6 +378,8 @@ export class PretendBoard {
     this.links = {};             // a master's two ports: { a: board, b: board }
     this.masterOf = null;        // a sensor's master, if it is wired to one
     this.canFlash = null;        // a master: true/false to force the `flash` capability; null = by version
+    this.canRegs = null;         // a master: the same for `flash_regs`, the register session of the pin check
+    this.pins = pins;            // a sensor: its PretendPins, or null for what its firmware's role implies
     this.timers = new Set();
     this.q = Promise.resolve();
     this.log = [];               // what happened, for tests: ["dtr-rts", "wdt-reset", "write 0x10000 982912", ...]
@@ -492,9 +586,14 @@ export class PretendBoard {
     return {
       event: "hello", link: 1, role, fw: ROLE_FW[role], fw_ver: this.app.version, git: this.git, board: this.sensorBoard,
       mac: this.mac.map((b) => b.toString(16).padStart(2, "0")).join(":"), reset: "poweron", radio: "run",
-      caps: role === "rid" ? ["dwell", "profile", "jitter", "subghz", "download"] : ["focus", "cadence", "bands", "spectrum", "selftest", "download"],
+      caps: role === "rid" ? ["dwell", "profile", "jitter", ...(this._pins().radio === "ok" ? ["subghz"] : []), "download"] : ["focus", "cadence", "bands", "spectrum", "selftest", "download"],
       cfg_id: 0,
     };
+  }
+  /** A sensor's pins: as given, or a radio that answers beside the Remote ID sensor and a bare header on the RF sensor. */
+  _pins() {
+    if (!this.pins) this.pins = new PretendPins({ radio: this.app && this.app.role === "rid" ? "ok" : "none" });
+    return this.pins;
   }
   _sensorCmd(msg, isFramed) {
     const role = this.app.role;
@@ -530,6 +629,7 @@ export class PretendBoard {
     const caps = ["levels", "seek", "battery", "location", "calibrate", "card", "walk_log"];
     const can = this.canFlash ?? versionAtLeast(this.app.version, "0.13.0");
     if (can) caps.push("flash");
+    if (can && (this.canRegs ?? versionAtLeast(this.app.version, "0.14.2"))) caps.push("flash_regs");
     return caps;
   }
   _portEntry(letter) {
@@ -553,8 +653,8 @@ export class PretendBoard {
     if (this.mode !== "app" || !this.port || !this.port._open) return;
     const rec = {
       event: "m_status", level: "CLEAR", coverage: "full", missing: [], battery_mv: 4010, battery_pct: 82, location: null, clock: false,
-      ports: ["a", "b"].map((l) => { const p = this._portEntry(l); return { port: l, state: p.state, role: p.role, ...(p.why ? { why: p.why } : {}) }; }),
-      known: 0, card: { state: "none" },
+      ports: ["a", "b"].map((l) => { const p = this._portEntry(l); return { port: l, state: p.state, role: p.role, records: p.state === "UP" ? Math.floor((Date.now() - this.bootMs) / 20) : 0, rx_bad: 0, loss: 0, fault: null, ...(p.why ? { why: p.why } : {}) }; }),
+      known: 0, card: { state: this.cardState ?? "none" },
     };
     if (this.mflash && (this.mflash.busy || this.mflash.rec.left === "loader")) rec.flash = this.mflash.rec;
     this._record(rec);
@@ -628,6 +728,37 @@ export class PretendBoard {
       this._runFlash();
       return;
     }
+    if ("ops" in msg) {   // a register session's reads and writes, as master/README.md, "A register session"
+      if (!f || !f.regs) return no("not_found", "regs");
+      if (!f.ready) return no("busy", "regs");
+      if (typeof msg.ops !== "string" || !msg.ops) return no("bad_arg", "ops");
+      const pins = this.links[f.port]._pins();
+      const ops = [];
+      for (let at = 0; at < msg.ops.length;) {
+        const read = msg.ops[at] === "r", digits = read ? 8 : 28;
+        const text = msg.ops.slice(at + 1, at + 1 + digits);
+        if ((!read && msg.ops[at] !== "w") || text.length !== digits || !/^[0-9A-Fa-f]+$/.test(text)) return no("bad_arg", "ops");
+        const addr = parseInt(text.slice(0, 8), 16);
+        if (addr < 0x60090000 || addr >= 0x60092000 || addr & 3) return no("range", "addr");
+        ops.push(read ? [addr] : [addr, parseInt(text.slice(8, 16), 16), parseInt(text.slice(16, 24), 16)]);
+        at += 1 + digits;
+      }
+      if (ops.length > 24) return no("range", "ops");
+      const reads = [];
+      for (const o of ops) { if (o.length === 1) reads.push(pins.read(o[0])); else pins.write(o[0], o[1], o[2]); }
+      this.log.push(`regs ${f.port} ${ops.length}`);
+      return ack({ reads });
+    }
+    if (msg.cancel && f && f.regs) {
+      ack({ flash: f.rec });
+      const s = this.links[f.port];
+      this._later(40 + 200 * this.pace, () => {
+        if (s) s.pins && Object.assign(s.pins, { mux: {}, en: 0, out: 0 });   // the restart gives every pin back
+        this._flashRec("done", { probe: true, chip: 23, rev: 100, role: s.app.role, now: s.app.version, reset: "poweron", ms: 900 });
+        this.mflash = null;
+      });
+      return;
+    }
     if (msg.cancel) {
       if (!f) return no("not_found", "flash");
       if (f.busy) return no("busy", "erased");
@@ -639,6 +770,17 @@ export class PretendBoard {
       if (f && f.busy) return no("busy", "flash");
       const s = this.links[msg.port];
       if (!s || s.mode !== "app") return no("busy", "port");
+      if (msg.regs && this._caps().includes("flash_regs")) {
+        this.mflash = { port: msg.port, role: s.app.role, size: 0, busy: true, regs: true, ready: false, rec: {} };
+        this._flashRec("loader", { probe: true, regs: "entering" });
+        ack({ flash: this.mflash.rec });
+        this._later(40 + 400 * this.pace, () => {
+          if (!this.mflash || !this.mflash.regs) return;
+          this.mflash.ready = true;
+          this._flashRec("loader", { probe: true, regs: "ready", chip: 23, rev: 100 });
+        });
+        return;
+      }
       this.mflash = { port: msg.port, role: s.app.role, size: 0, busy: true, rec: {} };
       this._flashRec("loader", { probe: true });
       ack({ flash: this.mflash.rec });
