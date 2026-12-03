@@ -50,6 +50,21 @@
       "borrow": {
         "rid": "release-2026-11-15"
       }
+    },
+    "release-2026-12-03-beta": {
+      "channel": "beta",
+      "label": "Anubis beta of 3 Dec, flip screen",
+      "note": "Newer than Anubis 1.0 and little tested: it was flashed onto one unit on 3 Dec 2026 and has had no bench test. Master 0.14.3-flip2 only; the sensors keep the firmware they have. On a unit built on the carrier board the master has to switch the sensors' power on. This one does, and Anubis 1.0's doesn't.",
+      "boards": {
+        "master-0.14.3-flip2": {
+          "notes": [
+            "FLIP SCREEN on the CAL screen turns the picture upside down and keeps it that way. This build starts out the other way up from Anubis 1.0.",
+            "It can update a sensor through the master, and it holds the factory test.",
+            "It is built from changes that aren't merged yet.",
+            "If you have turned the screen with FLIP SCREEN and then flash Anubis 1.0 or Bastet 0.9, the unit can lose its settings and start from the defaults."
+          ]
+        }
+      }
     }
   }
 }
