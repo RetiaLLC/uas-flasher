@@ -99,6 +99,7 @@ try {
     const link = new MasterLink(io);
     const says = async () => {
       const hello = await link.get("hello", "m_hello");
+      if (!hello) throw new Error("the master gives no hello");
       for (const p of hello.ports ?? []) say(`  port ${p.port}: ${p.state} ${p.role ?? "no sensor"} ${p.fw_ver ?? ""}${(p.caps ?? []).includes("subghz") ? "  (868 MHz radio found)" : ""}`);
       return hello;
     };

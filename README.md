@@ -11,7 +11,7 @@ Add `?demo` to the address to try the page with pretend boards and nothing plugg
 | | Cable in | How |
 | --- | --- | --- |
 | The master | The master's USB-C | The page asks the running master to restart into its loader, writes the bootloader, the partition table and the application with esptool-js, leaves with the chip's watchdog and reads the master's new hello |
-| A sensor, through the master | The master's USB-C | The page hands the sensor's application to the master, which writes it over the two wires of the sensor link. Offered only when the master says it can, which no released master does yet |
+| A sensor, through the master | The master's USB-C | The page hands the sensor's application to the master, which writes it over the two wires of the sensor link. Offered only when the master says it can: the beta's master (0.14.3-flip2) does, the recommended release's (0.12.0) does not |
 | A sensor, directly | That sensor's USB-C | The page sends the sensor's own loader command, writes, and leaves with the watchdog |
 
 ## A master with its sensors' firmware
@@ -26,9 +26,9 @@ A master of 0.14.0 or later keeps one firmware image for each sensor in its own 
 
 > **State, 5 Dec 2026.** Measured that day on one carrier-board unit (master `14:C1:9F:6D:1E:08`, chip revision 1.2, a cell, no card) with `node tools/board_run.mjs flash --role master --release release-2026-12-03-beta --store`, which runs the page's code: the first 4 kB of both kept images had been overwritten with zeros beforehand, and the master then reported no kept firmware. The page's code wrote the five files in 26 s, each compared with the loader's MD5; esptool 4.13.0 then found all five identical to the files; the master said hello as 0.14.3-flip2 and reported both images again. The unit's sensor on port a ran Remote ID firmware where the RF sensor's belongs, so the master wrote nothing by itself; told to with `force`, it wrote the RF image from its store in 18 s and the port came up as the RF sensor. **Not done: the box ticked in Chrome with a real board** (in Chrome only with the pretend boards), and a sensor of the right kind and another version, which is what the master writes by itself.
 
-> **State, 6 Dec 2026, the button.** Measured that day on workbench6 on unit `10:BD:A3:F7:96:9C`, beside a reference unit on the same bench. A 250 Hz control link on 2.4 GHz was on the air, and the reference unit listed it: the unit stayed CLEAR. It raised DETECT on a Remote ID test signal. After its master had written RF firmware onto port a, in 18.5 s, it listed the same control link. The master's command was sent through the bench's portal that day, and from a terminal on 5 Dec, not by the page. In Chrome the button has run only against the pretend boards (`?demo`, "A unit with Remote ID firmware on both sensors").
+> **State, 6 Dec 2026, the button.** Measured that day on workbench6 on unit `10:BD:A3:F7:96:9C`, beside a reference unit on the same bench. A 250 Hz control link on 2.4 GHz was on the air, and the reference unit listed it: the unit stayed CLEAR. It raised DETECT on a Remote ID test signal. After its master had written RF firmware onto port a, in 18.5 s, it listed the same control link. For that unit the master's command was sent through the bench's portal, as it had been from a terminal on 5 Dec, and not by the page.
 >
-> STATE-OF-PROOF-TO-FILL
+> Measured on workbench6 the same day: the page's own code, run there as `node tools/board_run.mjs mend` (it runs `site/js/north.js`), mended unit `10:BD:A3:F7:96:E0` (master 0.14.3-flip2). Port a ran Remote ID firmware 0.7.4 and came back as the RF sensor, 6da55bc; the master wrote and compared it in 18.8 s at 921600 baud, first try. The unit then listed the bench's Remote ID test signal on Wi-Fi and on Bluetooth, and the 250 Hz control link that the bench's reference unit listed at the same time. Three more units were mended that day by the same command of the master, sent by the bench's own program and not by the page. **Not done: the button pressed in Chrome with a real unit.** In Chrome it has run only against the pretend boards (`?demo`, "A unit with Remote ID firmware on both sensors").
 
 ## Checking a unit
 
@@ -178,7 +178,7 @@ PYTHON=... node tools/board_run.mjs mend  --device /dev/cu.usbmodem1101
 sh tests/run.sh
 ```
 
-Needs Node 20 or later and Python 3. About a minute.
+Needs Node 20 or later and Python 3. About two minutes.
 
 | File | What it shows |
 | --- | --- |
