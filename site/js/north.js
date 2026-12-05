@@ -177,7 +177,7 @@ export function choosePort(hello, standing, role, asked) {
     }
     port = held;
   }
-  if (!port) return { error: `No ${role} sensor is UP on this master. To put this firmware on another sensor (a new one, or a sensor that runs other firmware), flash it through the sensor's own USB-C port.` };
+  if (!port) return { error: `No ${role} sensor is UP on this master. A sensor that runs the other sensor's firmware can be written with the button on its card, when the master keeps sensor firmware. To put this firmware on another sensor (a new one, or a sensor that runs other firmware), flash it through the sensor's own USB-C port.` };
   return { port, held: port === held, now: ports[port] ?? null };
 }
 

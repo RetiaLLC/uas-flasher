@@ -19,11 +19,16 @@ Add `?demo` to the address to try the page with pretend boards and nothing plugg
 A master of 0.14.0 or later keeps one firmware image for each sensor in its own flash and writes its sensors from them (`master/README.md` of the firmware's repository, "The store"). Where a release has such images, the master's card has a second box: **Also load the sensor firmware into the master**. With it ticked the page writes five files in one pass over the master's USB-C: the bootloader, the partition table, each sensor's image at the start of the partition the master's own table has for it (`fw_rid`, `fw_rf`), and the application last.
 
 - The sensors are not written in that pass. After its restart the master writes each sensor that runs another version than the image it holds, by itself, once. The page asks the master what its sensors run every few seconds and says so until each runs what the master holds.
-- **The master does not change a sensor's kind.** A unit whose two sensors both run Remote ID firmware stays that way; the page says so and stops waiting. The master has a command for it (`flash` with `force`), which the page does not send.
+- **The master does not change a sensor's kind by itself, so the page offers to have it done.** Port a must have the RF sensor and port b the Remote ID sensor. The page reads the master's hello, and a sensor that carries the other sensor's firmware gets its card marked WRONG FIRMWARE, with a button there: WRITE RF SENSOR FIRMWARE ONTO PORT A, for one. After a question the master writes the right firmware from what it keeps (`flash` with `"from":"store"` and `force`), in about 20 s. After a flash with the box ticked the page names such a sensor and points to that button.
+- The button is offered whenever the connected master says it keeps sensor firmware (`flash_store` among its capabilities), whatever release is chosen on the page. It is not offered for Remote ID firmware on port a that has found the 868 MHz radio: that board is the Remote ID sensor, on the wrong port, and firmware does not mend that. A master that keeps no sensor firmware (0.12.0 for one) cannot do it: the card then says to flash the master with the box ticked first.
 - The page asks before it writes: which firmware the master will put onto the sensors, and the release's own word on which units it is for (`store_note` in `releases.config.json`).
 - A sensor that loses power while the master writes it is mended only through its own USB-C socket.
 
 > **State, 5 Dec 2026.** Measured that day on one carrier-board unit (master `14:C1:9F:6D:1E:08`, chip revision 1.2, a cell, no card) with `node tools/board_run.mjs flash --role master --release release-2026-12-03-beta --store`, which runs the page's code: the first 4 kB of both kept images had been overwritten with zeros beforehand, and the master then reported no kept firmware. The page's code wrote the five files in 26 s, each compared with the loader's MD5; esptool 4.13.0 then found all five identical to the files; the master said hello as 0.14.3-flip2 and reported both images again. The unit's sensor on port a ran Remote ID firmware where the RF sensor's belongs, so the master wrote nothing by itself; told to with `force`, it wrote the RF image from its store in 18 s and the port came up as the RF sensor. **Not done: the box ticked in Chrome with a real board** (in Chrome only with the pretend boards), and a sensor of the right kind and another version, which is what the master writes by itself.
+
+> **State, 6 Dec 2026, the button.** Measured that day on workbench6 on unit `10:BD:A3:F7:96:9C`, beside a reference unit on the same bench. A 250 Hz control link on 2.4 GHz was on the air, and the reference unit listed it: the unit stayed CLEAR. It raised DETECT on a Remote ID test signal. After its master had written RF firmware onto port a, in 18.5 s, it listed the same control link. The master's command was sent through the bench's portal that day, and from a terminal on 5 Dec, not by the page. In Chrome the button has run only against the pretend boards (`?demo`, "A unit with Remote ID firmware on both sensors").
+>
+> STATE-OF-PROOF-TO-FILL
 
 ## Checking a unit
 
@@ -162,9 +167,10 @@ A browser asks a person to pick the port. To run the same code with the device n
 PYTHON=/path/to/a/python/with/pyserial node tools/board_run.mjs look  --device /dev/cu.usbmodem1101
 PYTHON=... node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role master
 PYTHON=... node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role master --usb-reset
+PYTHON=... node tools/board_run.mjs mend  --device /dev/cu.usbmodem1101
 ```
 
-`look` writes nothing. `flash` runs `site/js/direct.js` with esptool-js from `site/vendor/`, as the browser does, and writes the first release in the catalog. `--release TAG` writes another release, and `--store` adds the sensor firmware that release has for the master to keep, as the box on the master's card does. `--usb-reset` answers yes when the page asks whether to restart a new master over USB; `--yes other-board,other-flash` answers its other questions. Node has no serial ports, so `tools/serial_bridge.py` opens the device and `tools/node_serial.mjs` dresses it as Web Serial, with a board that leaves USB and comes back as a new port.
+`look` writes nothing. `flash` runs `site/js/direct.js` with esptool-js from `site/vendor/`, as the browser does, and writes the first release in the catalog. `--release TAG` writes another release, and `--store` adds the sensor firmware that release has for the master to keep, as the box on the master's card does. `--usb-reset` answers yes when the page asks whether to restart a new master over USB; `--yes other-board,other-flash` answers its other questions. `mend` is the button on a sensor's card, with the master on the device: a sensor that carries the other sensor's firmware is written by the master from what it keeps, and the page's question is answered yes. Node has no serial ports, so `tools/serial_bridge.py` opens the device and `tools/node_serial.mjs` dresses it as Web Serial, with a board that leaves USB and comes back as a new port.
 
 ## Tests
 
@@ -181,6 +187,7 @@ Needs Node 20 or later and Python 3. About a minute.
 | `tests/direct.test.mjs` | `direct.js` with esptool-js 0.7.1 against pretend boards, writing the real files of the release in the catalog: the master, both sensors, a silent board in its loader, the wrong board, two boards at once, a board that stays on USB. Every test checks that DTR and RTS were never changed |
 | `tests/through.test.mjs` | `north.js` against a pretend master |
 | `tests/store.test.mjs` | A master with its sensors' firmware: what the page fetches and refuses, the five files in a pretend master's flash with the settings kept and blanked, and what the page reads from a master's ports afterwards |
+| `tests/repair.test.mjs` | A sensor that carries the other sensor's firmware: which sensors the page finds, the master writing the right firmware from what it keeps, the two swapped, what stops it, and the pretend master updating another version by itself |
 | `tests/master_host.test.mjs` | `north.js` against the firmware repository's own master, built for a laptop, and its simulated sensors. Needs `UAS_TREE` and is skipped without it |
 
 `UAS_TREE` is a checkout or an export of the firmware's repository at a commit that has the master's sensor flasher:
