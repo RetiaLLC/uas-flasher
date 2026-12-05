@@ -130,14 +130,12 @@ test("what the master's ports say of the sensors it holds firmware for", () => {
   const both = keptState(kept, [rid("a"), rid("b")]);
   assert.equal(both.all, false);
   assert.match(both.said[1], /^RF sensor: the master doesn't hear one/);
-  assert.match(both.otherKind, /Both sensors run Remote ID sensor firmware.*needs RF sensor firmware/);
   const whole = keptState(kept, [rf("a"), rid("b")]);
-  assert.deepEqual([whole.all, whole.otherKind], [true, null]);
+  assert.equal(whole.all, true);
   assert.deepEqual(whole.said, ["Remote ID sensor on port B: runs 0.7.4, the firmware the master holds.", "RF sensor on port A: runs 6da55bc, the firmware the master holds."]);
   // The master's own word on whether a version differs counts before the page's comparison.
   const older = keptState(kept, [rf("a"), rid("b", { fw_ver: "0.7.3", store_fw: { version: "0.7.4", differs: true } })]);
   assert.equal(older.all, false);
-  assert.equal(older.otherKind, null);
   assert.match(older.said[0], /runs 0\.7\.3\. The master holds 0\.7\.4 for it/);
   // A master that says nothing of what it holds: the versions are compared, by name or by commit.
   assert.equal(keptState(kept, [rf("a", { store_fw: undefined }), rid("b", { store_fw: undefined })]).all, true);
@@ -145,6 +143,6 @@ test("what the master's ports say of the sensors it holds firmware for", () => {
   // A sensor that is being written is DOWN, and one port alone is not two sensors of one kind.
   const writing = keptState(kept, [{ port: "a", state: "DOWN", role: "rf", fw_ver: null }, rid("b")]);
   assert.match(writing.said[1], /not running at the moment/);
-  assert.equal(keptState(kept, [rid("b"), { port: "a", state: "DOWN", role: null }]).otherKind, null);
+  assert.equal(keptState(kept, [rid("b"), { port: "a", state: "DOWN", role: null }]).all, false);
   assert.equal(keptState(kept, undefined).all, false);
 });

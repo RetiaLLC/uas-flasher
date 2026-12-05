@@ -20,7 +20,7 @@ const pickedKey = (role) => {
 };
 const firstBuild = (role) => { const k = pickedKey(role); return k ? state.release.boards[k] : null; };
 import { DIRECT_STEPS, FlashError, flashDirect, look } from "./js/direct.js";
-import { LEFT, MasterLink, THROUGH_STEPS, ThroughError, flashThroughMaster } from "./js/north.js";
+import { LEFT, MasterLink, STORE_STEPS, THROUGH_STEPS, ThroughError, flashThroughMaster, writeFromStore, wrongKinds } from "./js/north.js";
 import { UNIT_STEPS, checkUnit } from "./js/vet.js";
 
 const $ = (id) => document.getElementById(id);
@@ -87,6 +87,7 @@ function heroFromConnection() {
     for (const p of c.who.ports) {
       line += p.role ? ` Port ${p.port.toUpperCase()} has the ${BOARDS[p.role].noun}, ${p.fw_ver ?? "version unknown"}.` : ` Port ${p.port.toUpperCase()} has no sensor running.`;
     }
+    for (const w of wrongKinds(c.who.ports)) line += ` Port ${w.port.toUpperCase()} should have the ${BOARDS[w.wants].noun}: see its card.`;
   }
   hero("linked", "CONNECTED", line);
 }
@@ -175,9 +176,17 @@ function renderRelease() {
 }
 
 // --- the three boards ---------------------------------------------------------
+/** On a connected master: the sensor that carries the other sensor's firmware where this kind belongs, or null. */
+function wrongFor(role) {
+  const c = state.conn;
+  if (!c || c.who.role !== "master" || role === "master") return null;
+  return wrongKinds(c.who.ports).find((w) => w.wants === role) ?? null;
+}
+
 function cardState(role) {
   const rel = firstBuild(role);
   const seen = state.seen[role];
+  if (wrongFor(role)) return ["WRONG FIRMWARE", "red"];
   if (!rel) return ["NOT IN THIS RELEASE", ""];
   if (!seen) return ["NOT CONNECTED", ""];
   if (seen.via === "master" && !seen.up) return ["DOWN", "red"];
@@ -241,6 +250,26 @@ function renderUnit() {
       ? el("details", { class: "card-notes" }, el("summary", { text: `NOTES ON THIS BUILD (${notes.length})` }), ...notes.map((n) => el("p", { text: n })))
       : null;
 
+    // A sensor that carries the other sensor's firmware: the master writes the right one from what it keeps.
+    // It is what the master holds already, so no release has to be chosen or ticked for it.
+    const repair = [];
+    const wrong = wrongFor(role);
+    if (wrong) {
+      const P = wrong.port.toUpperCase();
+      const says = `The sensor on port ${P} runs ${BOARDS[wrong.has].noun} firmware${wrong.version ? " " + wrong.version : ""}. ${b.name} firmware belongs there.`;
+      if (wrong.radio) {
+        repair.push(el("p", { class: "why" }, el("strong", { text: says }),
+          " It has found the 868 MHz radio, so that board is the Remote ID sensor: the two sensors' cables are on each other's ports. Firmware doesn't mend that."));
+      } else if ((state.conn.who.caps ?? []).includes("flash_store")) {
+        const fix = el("button", { class: "btn btn-main btn-wide", type: "button", text: `WRITE ${b.label} FIRMWARE ONTO PORT ${P}`, disabled: state.busy });
+        fix.addEventListener("click", () => repairKind(wrong));
+        repair.push(el("p", { class: "why" }, el("strong", { text: says }), " The master writes it from the firmware it keeps, in about 20 seconds."), fix);
+      } else {
+        repair.push(el("p", { class: "why" }, el("strong", { text: says }),
+          " This master keeps no sensor firmware to write it from. Flash the master from a release that offers \u201cAlso load the sensor firmware into the master\u201d, with that box ticked, and come back to this card."));
+      }
+    }
+
     const actions = [];
     if (role === "master") {
       const tick = el("input", { type: "checkbox", checked: state.wipe, disabled: blocked });
@@ -278,7 +307,7 @@ function renderUnit() {
       pick,
       el("dl", { class: "facts" }, el("dt", { text: "ON THE BOARD" }), onBoard, el("dt", { text: "THIS RELEASE" }), inRelease),
       notesBox,
-      el("div", { class: "card-actions" }, actions));
+      el("div", { class: "card-actions" }, repair, actions));
   });
   $("unit").replaceChildren(...cards);
 
@@ -617,6 +646,16 @@ function question(q, role) {
       no: "STOP",
     };
   }
+  if (q.kind === "from-store") {
+    const P = q.port.toUpperCase();
+    return {
+      text: q.has && q.has !== q.role
+        ? `Port ${P}: this sensor runs ${BOARDS[q.has].noun} firmware${q.was ? " " + q.was : ""}. Write ${BOARDS[q.role].noun} firmware onto it, from what the master keeps?`
+        : `Port ${P}: write the ${BOARDS[q.role].noun} firmware the master keeps onto this sensor?`,
+      more: q.warning,
+      yes: "WRITE IT", no: "STOP",
+    };
+  }
   if (q.kind === "through-master") {
     return {
       text: q.held
@@ -773,13 +812,15 @@ function watchSensors(kept, line) {
     const now = keptState(kept, state.conn.who.ports);
     renderUnit();
     const text = now.said.join("\n");
-    if (now.all) {
-      line.textContent = text + "\nEvery sensor runs the firmware the master holds.";
+    // A sensor that carries the other sensor's firmware stays that way: the master doesn't change a sensor's kind by itself.
+    const wrong = wrongKinds(state.conn.who.ports);
+    if (wrong.length) {
+      line.textContent = text + "\n" + wrong.map((w) => `Port ${w.port.toUpperCase()} runs ${BOARDS[w.has].noun} firmware where ${BOARDS[w.wants].noun} firmware belongs.`).join(" ")
+        + " The master doesn't change that by itself. Close this, then use the button on that sensor's card.";
       return;
     }
-    // Two sensors of one kind stay that way: no use in waiting. The first rounds are left to a sensor that links late.
-    if (now.otherKind && Date.now() - began > 20000) {
-      line.textContent = text + "\n" + now.otherKind;
+    if (now.all) {
+      line.textContent = text + "\nEvery sensor runs the firmware the master holds.";
       return;
     }
     if (Date.now() - began > 240000) {
@@ -847,6 +888,56 @@ async function flashThrough(role, key = role) {
   }
 }
 
+// --- a sensor that carries the other sensor's firmware, through the master ----------------
+async function repairKind(w) {
+  if (state.busy || !state.conn || !state.conn.link) return;
+  const b = BOARDS[w.wants];
+  const P = w.port.toUpperCase();
+  const link = state.conn.link;
+  setBusy(true, "WORKING", `Writing ${b.noun} firmware onto port ${P}, through the master.`);
+  sheet.open(`PORT ${P}: ${b.label} FIRMWARE`, "From the firmware the master keeps, through the master.", STORE_STEPS);
+  const hooks = {
+    log: (t) => sheet.log(t),
+    step: (key, s, detail) => sheet.step(key, s, detail),
+    progress: (done, total, phase) => sheet.progress(done, total, phase),
+    confirm: (q) => sheet.ask(question(q, w.wants)),
+  };
+  const stopLog = link.onRecord((rec) => {
+    if (rec && (rec.event === "flash" || (rec.event === "log" && rec.code === "flash"))) sheet.log(JSON.stringify(rec));
+  });
+  try {
+    const end = await writeFromStore({ link, port: w.port, role: w.wants, hooks });
+    await refreshMaster();
+    const nodes = [
+      el("p", {}, el("strong", { text: `The ${b.noun} on port ${String(end.port ?? w.port).toUpperCase()} runs ${end.now}.` }),
+        ` It ran ${BOARDS[w.has].noun} firmware${end.was ? " " + end.was : ""} before.`),
+      el("p", { class: "mono", text: `written and compared at ${end.baud} baud in ${Math.round((end.ms ?? 0) / 1000)} s, try ${end.try ?? 1}` }),
+    ];
+    if (end.version_ok === false) nodes.push(el("p", { text: "The sensor reports a different version than the master keeps. Check the version on the master's PORTS screen." }));
+    nodes.push(OFF_AND_ON(), el("p", { text: "Then check the unit again." }));
+    sheet.finish(end.version_ok === false ? "amber" : "green", end.version_ok === false ? "CHECK IT" : "DONE", nodes);
+    state.busy = false;
+    render();
+  } catch (e) {
+    const nodes = [el("p", {}, el("strong", { text: e && e.message ? e.message : String(e) }))];
+    if (e instanceof ThroughError && e.stopped) {
+      sheet.finish("amber", "STOPPED", nodes);
+      state.busy = false;
+      render();
+      return;
+    }
+    if (e instanceof ThroughError) {
+      nodes.push(el("p", { text: e.begun ? (LEFT[e.left] ?? "The sensor's state is unknown. Check the master's PORTS screen.") : "Nothing was written to the sensor." }));
+    }
+    try { await refreshMaster(); } catch { /* the master may have gone */ }
+    sheet.finish("red", "FAILED", nodes, () => { sheet.close(); const again = wrongFor(w.wants); if (again) repairKind(again); });
+    state.busy = false;
+    render();
+  } finally {
+    stopLog();
+  }
+}
+
 // --- pretend boards, for ?demo ------------------------------------------------------
 async function pretend() {
   const sim = await import("./demo/sim.js");
@@ -867,6 +958,15 @@ async function pretend() {
   const ridD = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.4", 13), pins: new sim.PretendPins({ radio: "unpowered" }), ...opts });
   const masterD = serial.add(sim.wire(new sim.PretendBoard({ name: "A unit with two soldering faults", kind: "master", image: await mk("uas_detector_master", "0.14.2", 14), mac: [0x10, 0xbd, 0xa3, 0x00, 0x0f, 0x01], ...opts }), { a: rfD, b: ridD }));
   masterD.cardState = "logging";
+  // A unit as they come from a first flash of the sensors: Remote ID firmware on both, and a master that keeps the firmware of each.
+  const rfE = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.4", 15), pins: new sim.PretendPins({ radio: "none" }), ...opts });
+  const ridE = new sim.PretendBoard({ kind: "xiao", image: await mk("c5_drone_detector", "0.7.4", 16), ...opts });
+  const masterE = new sim.PretendBoard({ name: "A unit with Remote ID firmware on both sensors", kind: "master", image: await mk("uas_detector_master", "0.14.3", 17), mac: [0x10, 0xbd, 0xa3, 0x00, 0x10, 0x01], ...opts });
+  masterE.flash.set(await mk("c5_drone_detector", "0.7.4", 18), 0x410000);
+  masterE.flash.set(await mk("widscan58", "6da55bc", 19), 0x610000);
+  masterE._start("boot");          // it reads what it keeps when it starts
+  masterE.cardState = "logging";
+  serial.add(sim.wire(masterE, { a: rfE, b: ridE }));
   const blank = serial.add(new sim.PretendBoard({ name: "A blank XIAO in its loader", kind: "xiao", image: null, inLoader: true, mac: [0x10, 0xbd, 0xa3, 0x00, 0x0c, 0x01], ...opts }));
   const fresh = serial.add(new sim.PretendBoard({ name: "A new master from the factory", kind: "master", image: null, foreign: true, mac: [0x10, 0xbd, 0xa3, 0x00, 0x0d, 0x01], ...opts }));
   const about = new Map([
@@ -876,10 +976,11 @@ async function pretend() {
     [masterB, "Firmware 0.13.0, which can update sensors, with sensors on both ports"],
     [masterC, "Firmware 0.14.2, with sensors on both ports and nothing wrong"],
     [masterD, "Firmware 0.14.2. Its 868 MHz radio has no power, and two pins of the RF sensor are bridged"],
+    [masterE, "Firmware 0.14.3, which keeps firmware for both sensors. The sensor on port A carries Remote ID firmware where the RF sensor's belongs"],
     [blank, "No firmware, as when you hold BOOT while connecting it"],
     [fresh, "Runs the manufacturer's firmware"],
   ]);
-  const order = [masterA, fresh, ridA, rfA, masterB, masterC, masterD, blank];
+  const order = [masterA, fresh, ridA, rfA, masterB, masterC, masterD, masterE, blank];
   serial.choose = (boards) => new Promise((resolve) => {
     const list = $("chooser-list");
     const close = (board) => { $("chooser").hidden = true; resolve(board); };

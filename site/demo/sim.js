@@ -31,7 +31,7 @@
 //     and knows none of our commands.
 
 import { crc32, hex8, md5 as md5hex, concat, framed, unframed } from "../js/bytes.js";
-import { readAppHead } from "../js/image.js";
+import { readAppHead, readImage } from "../js/image.js";
 
 const CHIP_ESP32C5 = 23;
 const APP_OFFSET = 0x10000;
@@ -118,6 +118,8 @@ export async function makeImage({ project, version, size = 64 * 1024, chip = CHI
 
 const PROJECT_ROLE = { uas_detector_master: "master", c5_drone_detector: "rid", widscan58: "rf" };
 const ROLE_FW = { master: "uas-detector-master", rid: "c5_drone_detector", rf: "fpv-detector" };
+// Where a master keeps each sensor's firmware in its own flash, and the room it has there (master/partitions.csv).
+const KEPT_AT = { rid: [0x410000, 0x200000], rf: [0x610000, 0x1f0000] };
 const SLOT_BYTES = { rid: 0x3f0000, rf: 0x1f0000 };
 
 function versionAtLeast(version, want) {
@@ -378,6 +380,8 @@ export class PretendBoard {
     this.links = {};             // a master's two ports: { a: board, b: board }
     this.masterOf = null;        // a sensor's master, if it is wired to one
     this.canFlash = null;        // a master: true/false to force the `flash` capability; null = by version
+    this.kept = {};              // a master: the sensor firmware in its own flash, read at each start
+    this.triedKept = new Set();  // a master: what it began to write by itself, which it does once (kept through restarts)
     this.canRegs = null;         // a master: the same for `flash_regs`, the register session of the pin check
     this.pins = pins;            // a sensor: its PretendPins, or null for what its firmware's role implies
     this.timers = new Set();
@@ -441,7 +445,9 @@ export class PretendBoard {
       return;
     }
     this.mode = "app";
+    this.kept = this.app.role === "master" ? { rid: this._readKept("rid"), rf: this._readKept("rf") } : {};
     if (this.app.role === "master") this._every(1000, () => this._masterStatus());
+    if (this.kept.rid || this.kept.rf) this._later(1200, () => this._updateFromKept());
     if (this.app.role === "rid") this._every(1000, () => this._record({ event: "status", radio: "run", heap: 96000 }));
     if (this.port && this.port._open) this._opened();
   }
@@ -625,10 +631,42 @@ export class PretendBoard {
   }
 
   // --- a master's firmware --------------------------------------------------
+  /** The image a master keeps for that kind of sensor, as it lies in its own flash: { version, data }, or null. */
+  _readKept(role) {
+    const [at, room] = KEPT_AT[role];
+    const head = readAppHead(this.flash.subarray(at, at + 0x120));
+    if (!head || head.chipId !== CHIP_ESP32C5 || PROJECT_ROLE[head.project] !== role) return null;
+    const image = readImage(this.flash.subarray(at, at + room));   // its own headers say how long it is
+    return image.total ? { version: head.version, data: this.flash.slice(at, at + image.total) } : null;
+  }
+  /** As the real master does by itself: a sensor that runs another version of its own kind than the image kept for it is written, once. */
+  _updateFromKept() {
+    if (this.mode !== "app" || this.mflash) return;
+    for (const letter of ["a", "b"]) {
+      const e = this._portEntry(letter);
+      const k = e.state === "UP" ? this.kept[e.role] : null;
+      if (!k || e.fw_ver === k.version || e.git === k.version || this.triedKept.has(e.role + " " + k.version)) continue;
+      this.triedKept.add(e.role + " " + k.version);
+      this._beginKept(letter, e.role, "master", e);
+      return;
+    }
+  }
+  _beginKept(letter, role, by, entry) {
+    const k = this.kept[role];
+    this.mflash = { port: letter, role, size: k.data.length, image: k.data, version: k.version, got: k.data.length, busy: false,
+                    was: entry.fw_ver, wasGit: entry.git, from: "store", by, rec: {} };
+    this._flashRec("receiving");
+    this._later(20, () => {
+      if (!this.mflash || this.mflash.from !== "store" || this.mflash.busy) return;
+      this._flashRec("ready");
+      this._runFlash();
+    });
+  }
   _caps() {
     const caps = ["levels", "seek", "battery", "location", "calibrate", "card", "walk_log"];
     const can = this.canFlash ?? versionAtLeast(this.app.version, "0.13.0");
     if (can) caps.push("flash");
+    if (can && this.kept && (this.kept.rid || this.kept.rf)) caps.push("flash_store");
     if (can && (this.canRegs ?? versionAtLeast(this.app.version, "0.14.2"))) caps.push("flash_regs");
     return caps;
   }
@@ -639,7 +677,9 @@ export class PretendBoard {
       return { port: letter, state: "DOWN", role: null, fw: null, fw_ver: null, git: null, board: null, mac: null, reset: null, caps: [], ...(why ? { why } : {}) };
     }
     const h = s._sensorHello();
-    return { port: letter, state: "UP", role: h.role, fw: h.fw, fw_ver: h.fw_ver, git: h.git, board: h.board, mac: h.mac, reset: h.reset, caps: h.caps };
+    const k = this.kept ? this.kept[h.role] : null;
+    return { port: letter, state: "UP", role: h.role, fw: h.fw, fw_ver: h.fw_ver, git: h.git, board: h.board, mac: h.mac, reset: h.reset, caps: h.caps,
+             ...(k ? { store_fw: { file: "store/" + h.role, size: k.data.length, version: k.version, differs: h.fw_ver !== k.version && h.git !== k.version } } : {}) };
   }
   _masterHello() {
     if (this.mode !== "app") return;
@@ -690,7 +730,7 @@ export class PretendBoard {
   // The master's sensor flasher, as master/README.md of the sensor-flash branch describes its stream.
   _flashRec(state, extra = {}) {
     const f = this.mflash;
-    f.rec = { state, port: f.port, role: f.role, by: "usb", size: f.size, offset: APP_OFFSET, version: f.version ?? null, ...extra };
+    f.rec = { state, port: f.port, role: f.role, by: f.by ?? "usb", ...(f.from ? { from: f.from } : {}), size: f.size, offset: APP_OFFSET, version: f.version ?? null, ...extra };
     this._record({ event: "flash", ...f.rec });
   }
   _masterFlash(msg, ack, no) {
@@ -791,6 +831,24 @@ export class PretendBoard {
       });
       return;
     }
+    if (msg.from === "store") {
+      // The image the master keeps for that kind of sensor: the command is the `go` (master/README.md, "The store").
+      // `force` writes it although the sensor on that port says it is the other kind; it needs the port and the role both.
+      if (!this._caps().includes("flash_store")) return no("unsupported", "store");
+      if (f && (f.busy || f.rec.state === "receiving" || f.rec.state === "ready" || f.rec.left === "loader")) return no("busy", "flash");
+      if ("role" in msg && msg.role !== "rid" && msg.role !== "rf") return no("bad_arg", "role");
+      if ("port" in msg && msg.port !== "a" && msg.port !== "b") return no("bad_arg", "port");
+      if (msg.force && (!msg.port || !msg.role)) return no("bad_arg", "force");
+      const where = msg.port ?? ["a", "b"].find((l) => this._portEntry(l).role === msg.role);
+      if (!where) return no(msg.role ? "not_found" : "bad_arg", msg.role ? "role" : "port");
+      const now = this._portEntry(where);
+      if (now.state !== "UP") return no("busy", "port");
+      const kind = msg.role ?? now.role;
+      if (now.role !== kind && !msg.force) return no("bad_arg", "role");
+      if (!this.kept[kind]) return no("not_found", "store");
+      this._beginKept(where, kind, "usb", now);
+      return ack({ flash: this.mflash.rec });
+    }
     // Begin.
     if (f && (f.busy || f.rec.state === "receiving" || f.rec.state === "ready" || f.rec.left === "loader")) return no("busy", "flash");
     if (msg.role !== "rid" && msg.role !== "rf") return no("bad_arg", "role");
@@ -838,6 +896,7 @@ export class PretendBoard {
       this._flashRec("done", { baud: 921600, try: 1, was: f.was, was_git: f.wasGit, now, now_git: sensor.git, reset: "poweron",
                                version_ok: now === f.version, ms: Date.now() - started });
       this.mflash = null;
+      if (f.by === "master") this._later(600, () => this._updateFromKept());   // the other sensor's turn
     } catch (e) {
       this._flashRec("failed", { at: "write", why: String(e && e.message), left: "loader" });
       f.busy = false;

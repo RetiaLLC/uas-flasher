@@ -5,6 +5,7 @@
 //   node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role master
 //   node tools/board_run.mjs flash --device /dev/ttyACM0 --role rid --yes other-board
 //   node tools/board_run.mjs check --device /dev/cu.usbmodem1101 [--all] [--json FILE]
+//   node tools/board_run.mjs mend  --device /dev/cu.usbmodem1101
 //
 // A browser asks a person to pick the port; here the device is named. Everything
 // after that is the page's code as the browser runs it: site/js/direct.js with
@@ -24,6 +25,8 @@
 //                          (default: the Seeed XIAO's build, as on the page)
 //
 // `look` writes nothing: it opens the port, asks the board what it is, and says what it heard.
+// `mend` is the button on a sensor's card: a sensor that carries the other sensor's firmware is written by the master
+// with the right one, from the firmware the master keeps (site/js/north.js, writeFromStore). The page's question is answered yes.
 // `check` writes nothing either: it runs the page's check of a unit through the master on the device
 // (site/js/vet.js). Ends with status 1 when a check fails. --all lists the checks that passed too.
 
@@ -54,7 +57,7 @@ function args(argv) {
 
 const opt = args(process.argv.slice(2));
 const action = opt._[0];
-if (!["look", "flash", "check"].includes(action) || !opt.device || (action === "flash" && !BOARDS[opt.role])) {
+if (!["look", "flash", "check", "mend"].includes(action) || !opt.device || (action === "flash" && !BOARDS[opt.role])) {
   console.error(readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").filter((l) => l.startsWith("//")).map((l) => l.slice(3)).join("\n"));
   process.exit(2);
 }
@@ -87,6 +90,43 @@ try {
     for (const line of io.lines.slice(0, 6)) say("  heard: " + line.slice(0, 150));
     await io.close();
     await finish(0);
+  }
+
+  if (action === "mend") {
+    const { MasterLink, writeFromStore, wrongKinds } = await import(join(SITE, "js/north.js"));
+    const { io, who } = await look(port);
+    if (who.role !== "master") throw new Error("this is not a master: " + (who.role ?? "nothing that names a firmware"));
+    const link = new MasterLink(io);
+    const says = async () => {
+      const hello = await link.get("hello", "m_hello");
+      for (const p of hello.ports ?? []) say(`  port ${p.port}: ${p.state} ${p.role ?? "no sensor"} ${p.fw_ver ?? ""}${(p.caps ?? []).includes("subghz") ? "  (868 MHz radio found)" : ""}`);
+      return hello;
+    };
+    let hello = await says();
+    const wrong = wrongKinds(hello.ports);
+    if (!wrong.length) say("every sensor that runs carries its own kind of firmware: nothing to mend");
+    let failed = 0;
+    for (const w of wrong) {
+      if (w.radio) { say(`port ${w.port}: ${w.has} firmware that has found the 868 MHz radio: that board is the Remote ID sensor, on the wrong port. Not written.`); failed++; continue; }
+      say(`port ${w.port}: runs ${w.has} firmware ${w.version ?? ""}, and ${w.wants} firmware belongs there`);
+      const hooks = {
+        log: (text) => say("  " + text),
+        step: (key, state, detail) => say(`STEP ${key}: ${state}${detail ? "  " + detail : ""}`),
+        progress: () => {},
+        confirm: async (q) => { say(`ASKED ${q.kind} ${JSON.stringify({ port: q.port, role: q.role, has: q.has, was: q.was })} -> yes`); return true; },
+      };
+      try {
+        const end = await writeFromStore({ link, port: w.port, role: w.wants, hooks });
+        say(`RESULT port ${end.port}: was ${end.was}, now ${end.now}, version_ok ${end.version_ok}, ${end.ms} ms, try ${end.try ?? 1}, ${end.baud} baud`);
+      } catch (e) {
+        say(`FAILED port ${w.port}: ${e.message}${e.begun ? `  (left: ${e.left})` : "  (nothing was written)"}`);
+        failed++;
+      }
+    }
+    if (wrong.length) hello = await says();
+    link.close();
+    await io.close();
+    await finish(failed || wrongKinds(hello.ports).length ? 1 : 0);
   }
 
   if (action === "check") {

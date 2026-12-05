@@ -41,11 +41,8 @@ export function storeOf(board) {
 
 /**
  * What a master's ports (m_hello.ports) say of the sensors it was given firmware for.
- * Resolves nothing and asks nothing: { said: a line for each kept firmware, all: every sensor runs
- * what the master holds, otherKind: a line if a sensor carries the other sensor's firmware, else null }.
- *
- * The master writes a sensor that runs another version by itself. It does not change a sensor's kind:
- * two sensors that both run one kind's firmware stay that way until a person sees to it.
+ * Asks nothing: { said: a line for each kept firmware, all: every sensor runs what the master holds }.
+ * A sensor that carries the other sensor's firmware is north.js's wrongKinds to find.
  */
 export function keptState(kept, ports) {
   ports = ports ?? [];
@@ -60,13 +57,7 @@ export function keptState(kept, ports) {
     if (same) { there++; return `${where}: runs ${p.fw_ver ?? k.version}, the firmware the master holds.`; }
     return `${where}: runs ${p.fw_ver ?? "another version"}. The master holds ${k.version} for it.`;
   });
-  const missing = kept.filter((k) => !ports.some((x) => x.role === k.role));
-  const up = ports.filter((x) => x.state === "UP" && x.role);
-  const twice = up.find((x) => up.some((y) => y !== x && y.role === x.role));
-  const otherKind = missing.length && twice
-    ? `Both sensors run ${BOARDS[twice.role].noun} firmware, so one of them carries the wrong firmware. The master doesn't change a sensor's kind by itself: that sensor needs ${BOARDS[missing[0].role].noun} firmware through its own USB-C port.`
-    : null;
-  return { said, all: there === kept.length, otherKind };
+  return { said, all: there === kept.length };
 }
 
 /**

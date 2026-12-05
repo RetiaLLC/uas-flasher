@@ -27,7 +27,33 @@ export const THROUGH_STEPS = [
   ["hello", "Confirm the new version"],
 ];
 
+/** For a write from the firmware the master keeps: one step more, at the start. */
+export const STORE_STEPS = [["read", "Read the firmware the master keeps"], ...THROUGH_STEPS.slice(1)];
+
+/** The kind of sensor each port of a unit has: the RF sensor on a, the Remote ID sensor on b. */
+export const ROLE_AT = { a: "rf", b: "rid" };
+
+/**
+ * The sensors in a master's hello (its `ports`) that carry the other sensor's firmware:
+ * [{ port, has, wants, version, radio }]. Units come that way: both sensors are the same board,
+ * and one firmware may have been put on both, or the two swapped.
+ *
+ * `radio` is true where Remote ID firmware has found its 868 MHz radio: that board is the Remote ID
+ * sensor, whatever port it is on, and the RF sensor's firmware is not for it.
+ */
+export function wrongKinds(ports) {
+  return (ports ?? [])
+    .filter((p) => p.state === "UP" && (p.role === "rf" || p.role === "rid") && ROLE_AT[p.port] && p.role !== ROLE_AT[p.port])
+    .map((p) => ({ port: p.port, has: p.role, wants: ROLE_AT[p.port], version: p.fw_ver ?? null, radio: p.role === "rid" && (p.caps ?? []).includes("subghz") }));
+}
+
 const REFUSALS = {
+  "unsupported store": "this master keeps no sensor firmware",
+  "not_found store": "the master keeps no firmware for that sensor",
+  "busy store": "the master is still reading the firmware it keeps: try again in a moment",
+  "bad_arg force": "the master needs the port and the kind of sensor both",
+  "bad_arg port": "the master knows no such port",
+  "busy loader": "a sensor waits in its loader: that one first",
   "unsupported flash": "this master cannot flash a sensor",
   "unsupported ram": "this master has no external RAM to hold an image in",
   "unsupported download": "that sensor's firmware has no boot download command",
@@ -227,9 +253,16 @@ export async function flashThroughMaster({ link, role, image, version, port: ask
     throw new ThroughError(`The master refused to begin: ${refusal(ack)}. Nothing was written to the sensor.`);
   }
 
-  // Follow the master's own account of it.
-  const stepOf = { loader: "loader", erasing: "write", writing: "write", verifying: "write", restarting: "restart" };
-  const order = ["loader", "write", "restart", "hello"];
+  return follow(link, from, H, Date.now() + 120000 + (image.length / 1e6) * 240000);
+}
+
+/**
+ * Follows a flash by the master's own account of it, from record `from` of the link on.
+ * Resolves to the `flash` record it ended with (state `done`). Rejects with a ThroughError.
+ */
+async function follow(link, from, H, until, { first = null } = {}) {
+  const stepOf = { receiving: first, ready: first, loader: "loader", erasing: "write", writing: "write", verifying: "write", restarting: "restart" };
+  const order = [...(first ? [first] : []), "loader", "write", "restart", "hello"];
   let current = null;
   const show = (rec) => {
     const step = stepOf[rec.state];
@@ -242,7 +275,6 @@ export async function flashThroughMaster({ link, role, image, version, port: ask
     if (rec.state === "writing") H.progress(rec.pct ?? 0, 100, "write" + ((rec.try ?? 1) > 1 ? `, try ${rec.try}` : ""));
     if (rec.state === "restarting") { H.step("restart", "done"); H.step("hello", "run"); current = "hello"; }
   };
-  const until = Date.now() + 120000 + (image.length / 1e6) * 240000;
   let at = from;
   for (;;) {
     while (at < link.records.length) {
@@ -265,6 +297,38 @@ export async function flashThroughMaster({ link, role, image, version, port: ask
     }
     await link.wait((r) => r.event === "flash", 500);
   }
+}
+
+/**
+ * Have the master write a sensor from the firmware it keeps in its own flash.
+ *
+ *   link   a MasterLink
+ *   port   "a" | "b": the sensor
+ *   role   "rid" | "rf": the kind of firmware it gets
+ *   hooks  log, step(key, state, detail), progress(done, total, phase), confirm({...}) -> bool
+ *
+ * A sensor that runs the other kind's firmware is written all the same: the master is told so (`force`),
+ * which is its own way for a unit where the port says which sensor a board is. The master does the work
+ * and finishes alone if the page goes away.
+ *
+ * Resolves to the `flash` record the master ended with (state `done`). Rejects with a ThroughError.
+ */
+export async function writeFromStore({ link, port, role, hooks }) {
+  const H = withDefaults(hooks);
+  const hello = await link.get("hello", "m_hello");
+  if (!hello) throw new ThroughError("No master responds on this port.");
+  if (!(hello.caps ?? []).includes("flash_store")) {
+    throw new ThroughError(`Master firmware ${hello.fw_ver} keeps no sensor firmware to write from.`);
+  }
+  const now = (hello.ports ?? []).find((p) => p.port === port);
+  if (!now || now.state !== "UP") throw new ThroughError(`No sensor is running on port ${String(port).toUpperCase()}.`);
+  const go = await H.confirm({ kind: "from-store", role, port, has: now.role ?? null, was: now.fw_ver ?? null, warning: ONE_SLOT_WARNING });
+  if (!go) throw new ThroughError("Nothing was sent.", { stopped: true });
+  H.step("read", "run");
+  const from = link.records.length;
+  const ack = await link.cmd("flash", { port, role, from: "store", ...(now.role !== role ? { force: true } : {}) }, 5000);
+  if (!ack || !ack.ok) throw new ThroughError(`The master refused: ${refusal(ack)}. Nothing was written to the sensor.`);
+  return follow(link, from, H, Date.now() + 240000, { first: "read" });
 }
 
 /** Enter a sensor's loader, read the chip, leave. Nothing is written. Resolves to the master's `flash` record. */
