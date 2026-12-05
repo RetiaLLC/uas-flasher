@@ -34,8 +34,11 @@ def image(kind, project="uas_detector_master", version="1.0.0", chip=23, size=40
     return out + hashlib.sha256(out).digest()
 
 
-def table(app_size=0x400000):
+def table(app_size=0x400000, store=None):
+    """store: the room of each of the two partitions a master keeps its sensors' firmware in, or None for a master with none."""
     rows = [(b"nvs", 1, 2, 0x9000, 0x6000), (b"phy_init", 1, 1, 0xF000, 0x1000), (b"factory", 0, 0, 0x10000, app_size)]
+    if store:
+        rows += [(b"fw_rid", 1, 0x40, 0x410000, store), (b"fw_rf", 1, 0x41, 0x610000, store)]
     out = b"".join(struct.pack("<2sBBII16sI", b"\xaa\x50", t, st, off, size, label, 0) for label, t, st, off, size in rows)
     out += b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(out).digest()
     return out.ljust(0xC00, b"\xff")
@@ -51,15 +54,26 @@ class Release:
             f.write(data)
         return self
 
-    def board(self, role, project, version="1.0.0", app=None, sums=True):
+    def board(self, role, project, version="1.0.0", app=None, sums=True, store=None):
         files = {"%s-%s-bootloader.bin" % (role, version): image("bootloader"),
-                 "%s-%s-partition-table.bin" % (role, version): table(),
+                 "%s-%s-partition-table.bin" % (role, version): table(store=store),
                  "%s-%s-%s.bin" % (role, version, project): app if app is not None else image("app", project, version)}
         for name, data in files.items():
             self.put(name, data)
         if sums:
             self.put("SHA256SUMS-%s.txt" % role, "".join("%s  %s\n" % (hashlib.sha256(d).hexdigest(), n) for n, d in files.items()).encode())
         return self
+
+    def keeps(self, files, sums=True):
+        """Sensor firmware for the master to keep: {file name: data}."""
+        for name, data in files.items():
+            self.put(name, data)
+        if sums:
+            self.put("SHA256SUMS-store.txt", "".join("%s  %s\n" % (hashlib.sha256(d).hexdigest(), n) for n, d in files.items()).encode())
+        return self
+
+
+RID, RF = "c5_drone_detector", "widscan58"
 
 
 class BuildCatalog(unittest.TestCase):
@@ -146,6 +160,65 @@ class BuildCatalog(unittest.TestCase):
         r.put("release.json", json.dumps({"schema": 1, "boards": {"master": {"settings": {"sg_margin_db": 12}, "notes": ["a note"]}}}).encode())
         m = bc.read_release(r.dir)[0]["master"]
         self.assertEqual((m["settings"], m["notes"]), ({"sg_margin_db": 12}, ["a note"]))
+
+    def test_a_master_can_be_given_its_sensors_firmware_to_keep(self):
+        rid, rf = image("app", RID, "0.7.4", size=8192), image("app", RF, "6da55bc")
+        r = Release(self).board("master", "uas_detector_master", "0.14.3", store=0x200000)
+        r.keeps({"store-rid-0.7.4-carrier.bin": rid, "store-rf-6da55bc-xiao.bin": rf})
+        boards, notes = bc.read_release(r.dir)
+        self.assertEqual(sorted(boards), ["master"], "what the master keeps is not a board of its own")
+        self.assertEqual([p["kind"] for p in boards["master"]["parts"]], ["bootloader", "partition-table", "app"])
+        self.assertEqual([(s["role"], s["kind"], s["file"], s["offset"], s["size"], s["room"], s["project"], s["version"])
+                          for s in boards["master"]["store"]],
+                         [("rid", "store-rid", "store-rid-0.7.4-carrier.bin", 0x410000, 8192, 0x200000, RID, "0.7.4"),
+                          ("rf", "store-rf", "store-rf-6da55bc-xiao.bin", 0x610000, 4096, 0x200000, RF, "6da55bc")])
+        self.assertEqual(boards["master"]["store"][0]["sha256"], hashlib.sha256(rid).hexdigest())
+        self.assertTrue(any("rid 0.7.4 at 0x410000" in n for n in notes))
+        # One sensor's alone is taken too: the master then keeps what it has of the other.
+        one = Release(self).board("master", "uas_detector_master", store=0x200000).keeps({"store-rf-1.bin": rf})
+        self.assertEqual([s["role"] for s in bc.read_release(one.dir)[0]["master"]["store"]], ["rf"])
+        # And a release without any has no such member.
+        self.assertNotIn("store", bc.read_release(Release(self).board("master", "uas_detector_master", store=0x200000).dir)[0]["master"])
+
+    def test_sensor_firmware_the_master_cannot_keep_is_refused(self):
+        rid, rf = image("app", RID, "0.7.4"), image("app", RF, "6da55bc")
+        with_store = lambda: Release(self).board("master", "uas_detector_master", store=0x200000)  # noqa: E731
+        self.refused(Release(self).board("master", "uas_detector_master").keeps({"store-rid-1.bin": rid}), "no fw_rid partition")
+        self.refused(with_store().keeps({"store-rid-1.bin": rf}), "names itself widscan58")
+        self.refused(with_store().keeps({"store-rf-1.bin": image("app", "uas_detector_master")}), "names itself uas_detector_master")
+        self.refused(with_store().keeps({"store-rid-1.bin": image("bootloader")}), "is a bootloader")
+        self.refused(with_store().keeps({"store-rid-1.bin": image("app", RID, chip=13)}), "chip 13")
+        self.refused(with_store().keeps({"store-rid-1.bin": rid[:-40]}), "store-rid-1.bin")
+        self.refused(with_store().keeps({"store-rid-1.bin": rid, "store-rid-2.bin": rid}), "two files for the master to keep for rid")
+        self.refused(Release(self).board("master", "uas_detector_master", store=0x800).keeps({"store-rid-1.bin": rid}), "partition holds 2048")
+        self.refused(with_store().keeps({"store-rid-1.bin": rid}, sums=False), "SHA256SUMS-store.txt is missing")
+        self.refused(with_store().keeps({"store-rid-1.bin": rid}).put("store-rid-1.bin", rid[:-1] + b"\0"), "does not match SHA256SUMS-store.txt")
+        self.refused(with_store().keeps({"store-rid-1.bin": rid}).put("store-rf-1.bin", rf), "is not listed in SHA256SUMS-store.txt")
+        self.refused(Release(self).board("rid", RID).keeps({"store-rid-1.bin": rid}), "0 master builds")
+        boards, _ = bc.read_release(with_store().keeps({"store-rid-1.bin": rid}, sums=False).dir, need_sums=False)
+        self.assertEqual(len(boards["master"]["store"]), 1)
+
+    def test_build_serves_what_the_master_keeps_and_the_publishers_word_on_it(self):
+        root = tempfile.mkdtemp(prefix="uas_flasher_build_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        releases, site = os.path.join(root, "releases"), os.path.join(root, "site")
+        os.makedirs(os.path.join(releases, "v2"))
+        os.makedirs(site)
+        r = Release(self).board("master", "uas_detector_master", "0.14.3", store=0x200000)
+        r.keeps({"store-rid-0.7.4.bin": image("app", RID, "0.7.4"), "store-rf-6da55bc.bin": image("app", RF, "6da55bc")})
+        for name in os.listdir(r.dir):
+            os.rename(os.path.join(r.dir, name), os.path.join(releases, "v2", name))
+        config = os.path.join(root, "releases.config.json")
+        with open(config, "w") as f:
+            json.dump({"releases": {"v2": {"channel": "beta", "boards": {"master-0.14.3": {"store_note": "Carrier board only."}}}}}, f)
+        self.assertEqual(bc.main(["build", "--releases", releases, "--out", site, "--config", config]), 0)
+        with open(os.path.join(site, "catalog.json")) as f:
+            master = json.load(f)["releases"][0]["boards"]["master"]
+        self.assertEqual(master["store_note"], "Carrier board only.")
+        self.assertEqual([s["file"] for s in master["store"]], ["firmware/v2/store-rid-0.7.4.bin", "firmware/v2/store-rf-6da55bc.bin"])
+        for s in master["store"]:
+            with open(os.path.join(site, s["file"]), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), s["sha256"])
 
     def test_build_writes_the_catalog_and_copies_the_files(self):
         root = tempfile.mkdtemp(prefix="uas_flasher_build_")

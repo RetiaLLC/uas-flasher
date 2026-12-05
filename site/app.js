@@ -9,7 +9,7 @@
 
 import { BOARDS, ROLES, compareVersions, sameVersion } from "./js/boards.js";
 import { bytesText } from "./js/bytes.js";
-import { FileError, VALIDATED, buildsOf, fetchBoard, firstRelease, loadCatalog } from "./js/catalog.js";
+import { FileError, VALIDATED, buildsOf, fetchBoard, firstRelease, keptState, loadCatalog, storeOf } from "./js/catalog.js";
 
 /** The first build of a role in the release in view, or null. */
 // The build a card offers: the board picked in its drop-down, else the Seeed XIAO's, else the first.
@@ -37,6 +37,7 @@ const state = {
   busy: false,
   armed: false,
   wipe: false,
+  store: false,     // a master is also given the sensor firmware its release has for it to keep
   pick: {},         // role -> the build key picked in the card's board drop-down
   pickFrom: {},     // role -> "sensor" when the pick follows what a connected sensor reports
   check: null,      // what the last check of a unit found, until another board is connected
@@ -92,6 +93,9 @@ function heroFromConnection() {
 
 // After any flash, until it is known why one unit at a test detected nothing until it was restarted.
 const OFF_AND_ON = () => el("p", {}, el("strong", { text: "Before you use the unit, switch it off and on once." }));
+
+/** The sensor firmware a master is given to keep, in words: "Remote ID sensor 0.7.4 and RF sensor 6da55bc". */
+const keptWords = (kept) => kept.map((k) => `${BOARDS[k.role].noun} ${k.version}`).join(" and ");
 
 // --- the release ------------------------------------------------------------
 const CHANNEL = {
@@ -149,9 +153,9 @@ function renderRelease() {
     }
     for (const [, b] of builds) {
     rows.push(el("tr", { class: "grp" }, el("td", { colspan: "4", text: `${BOARDS[role].label}${b.label ? " (" + b.label.toUpperCase() + ")" : ""}  ${b.version}  built ${b.built}  ESP-IDF ${b.idf}` })));
-    for (const p of b.parts) {
+    for (const p of [...b.parts, ...storeOf(b)]) {
       rows.push(el("tr", {},
-        el("td", { text: p.file.split("/").pop() }),
+        el("td", { text: p.file.split("/").pop() + (p.role ? `  (${BOARDS[p.role].noun} ${p.version}, kept in the master)` : "") }),
         el("td", { class: "num", text: "0x" + p.offset.toString(16) }),
         el("td", { class: "num", text: bytesText(p.size) }),
         el("td", { class: "sha", text: p.sha256 })));
@@ -244,6 +248,15 @@ function renderUnit() {
       const go = el("button", { class: "btn btn-main btn-wide", type: "button", text: "FLASH THE MASTER", disabled: blocked });
       go.addEventListener("click", () => flashOwn("master"));
       actions.push(go, el("label", { class: "tick" }, tick, el("span", { text: "Also erase settings, paired phones, and learned signals" })));
+      const kept = storeOf(rel);
+      if (kept.length) {
+        // The sensor firmware this build can keep in its own flash, and write its sensors from by itself.
+        const keep = el("input", { type: "checkbox", checked: state.store, disabled: blocked });
+        keep.addEventListener("change", () => { state.store = keep.checked; });
+        actions.push(el("label", { class: "tick" }, keep, el("span", { text: `Also load the sensor firmware into the master: ${keptWords(kept)}` })),
+          el("p", { class: "why" }, "The master keeps it and, after its restart, updates each sensor that runs another version by itself. ",
+            rel.store_note ? el("strong", { text: rel.store_note }) : null));
+      }
       if (!rel) actions.push(el("p", { class: "why", text: "This release doesn't include master firmware." }));
     } else if (rel) {
       const block = throughBlock(role);
@@ -635,20 +648,31 @@ async function flashOwn(role, retryPort = null, key = role) {
   if (c && port === c.port) await drop();
 
   const wipe = role === "master" && state.wipe;
+  const kept = role === "master" && state.store ? storeOf(rel) : [];
   setBusy(true, "WORKING", `Flashing the ${b.noun}.`);
-  sheet.open(`FLASHING THE ${b.label}`, `${rel.version}, through ${b.socket}.` + (wipe ? " Its settings are erased as well." : ""),
+  sheet.open(`FLASHING THE ${b.label}`, `${rel.version}, through ${b.socket}.` + (wipe ? " Its settings are erased as well." : "")
+    + (kept.length ? ` It is given firmware to keep for its sensors: ${keptWords(kept)}.` : ""),
     [["files", "Fetch and check the files"], ...DIRECT_STEPS]);
   const hooks = {
     log: (t) => sheet.log(t),
     step: (key, s, detail) => sheet.step(key, s, detail),
-    progress: (done, total, kind) => sheet.progress(done, total, kind === "done" ? "" : kind),
+    progress: (done, total, kind) => sheet.progress(done, total, kind === "done" ? "" : /^store-/.test(kind) ? "sensor firmware" : kind),
     confirm: (q) => sheet.ask(question(q, role)),
     pickAgain: (why) => sheet.pick(`The board disconnected during ${why}, and the browser didn't reconnect it. Select it again in the list.`),
   };
   let lastPort = port;
   try {
+    if (kept.length) {
+      // The master will write its sensors with this by itself: the person says that this is the unit it is for.
+      const go = await sheet.ask({
+        text: `After its restart the master writes this firmware onto its sensors by itself: ${keptWords(kept)}.`,
+        more: (rel.store_note ? rel.store_note + " " : "") + "Keep the unit switched on while it does. A sensor that loses power while it is written can be mended only through its own USB-C port.",
+        yes: "LOAD IT", no: "STOP",
+      });
+      if (!go) throw new FlashError("ask", "Nothing was written.", { stopped: true });
+    }
     sheet.step("files", "run");
-    const { board, parts } = await fetchBoard(state.release, key, (done, total) => sheet.progress(done, total, "files"));
+    const { board, parts } = await fetchBoard(state.release, key, (done, total) => sheet.progress(done, total, "files"), "", { store: kept.length > 0 });
     sheet.step("files", "done", `${parts.length} files, each matches its SHA-256`);
     const esptool = await loadEsptool();
     const out = await flashDirect({ serial: state.serial, esptool, port, role, board, parts, wipe, hooks });
@@ -690,11 +714,24 @@ async function flashOwn(role, retryPort = null, key = role) {
       nodes.push(el("p", { text: "This release recommends these settings, which a new flash doesn't include:" }),
         el("p", { class: "mono", text: JSON.stringify(board.settings) }), el("div", { class: "row" }, send, said));
     }
-    nodes.push(OFF_AND_ON());
+    let watch = null;
+    if (kept.length) {
+      watch = el("p", { class: "mono watch", text: "Asking the master what its sensors run." });
+      nodes.push(
+        el("p", {}, el("strong", { text: `The master now holds firmware for its sensors: ${keptWords(kept)}.` }),
+          " It updates each sensor that runs another version by itself, one after the other, in about half a minute each."),
+        el("p", {}, el("strong", { text: "Keep the unit switched on until both sensors run it." }),
+          " A sensor that loses power while it is written can be mended only through its own USB-C port."),
+        watch,
+        el("p", { text: "When both sensors run it, switch the unit off and on once before you use it." }));
+    } else {
+      nodes.push(OFF_AND_ON());
+    }
     sheet.finish(out.settled ? "green" : "amber", out.settled ? "DONE" : "CHECK IT", nodes);
     state.busy = false;
     render();
     if (out.settled) hero("done", "DONE", $("hero-line").textContent);
+    if (watch) watchSensors(kept, watch);
   } catch (e) {
     if (e && e.port) lastPort = e.port;
     const nodes = [el("p", {}, el("strong", { text: e && e.message ? e.message : String(e) }))];
@@ -716,6 +753,43 @@ async function flashOwn(role, retryPort = null, key = role) {
     render();
     hero("fail", "FAILED", "The flash didn't complete. The details show the board's state.");
   }
+}
+
+/**
+ * After a master was given its sensors' firmware: says in `line` what each
+ * sensor runs, every few seconds, until each runs what the master holds or
+ * four minutes are over. It only asks the master for its hello.
+ */
+function watchSensors(kept, line) {
+  const link = state.conn && state.conn.link;
+  const elsewhere = "Tap PORTS on the master to see what each sensor runs.";
+  if (!link) { line.textContent = elsewhere; return; }
+  const began = Date.now();
+  const round = async () => {
+    // Another board on the cable, another job begun, or the sheet closed: nothing more to say here.
+    if (!state.conn || state.conn.link !== link || state.busy || !line.isConnected) return;
+    try { await refreshMaster(); } catch { /* asked again in a moment */ }
+    if (!state.conn || state.conn.link !== link || state.busy) return;
+    const now = keptState(kept, state.conn.who.ports);
+    renderUnit();
+    const text = now.said.join("\n");
+    if (now.all) {
+      line.textContent = text + "\nEvery sensor runs the firmware the master holds.";
+      return;
+    }
+    // Two sensors of one kind stay that way: no use in waiting. The first rounds are left to a sensor that links late.
+    if (now.otherKind && Date.now() - began > 20000) {
+      line.textContent = text + "\n" + now.otherKind;
+      return;
+    }
+    if (Date.now() - began > 240000) {
+      line.textContent = text + "\nNot every sensor runs the master's firmware after four minutes. " + elsewhere;
+      return;
+    }
+    line.textContent = text;
+    setTimeout(round, 5000);
+  };
+  setTimeout(round, 3000);
 }
 
 // --- a sensor through the master ---------------------------------------------------
@@ -849,6 +923,7 @@ async function start() {
     // The picks were this release's builds: start again from what the sensor reports.
     state.pick = {};
     state.pickFrom = {};
+    state.store = false;      // what another release has for a master to keep is another matter
     const cable = state.conn && state.conn.who;
     if (cable && (cable.role === "rid" || cable.role === "rf")) followBoard("rf", cable.board);
     else if (state.seen.rf) followBoard("rf", state.seen.rf.board);

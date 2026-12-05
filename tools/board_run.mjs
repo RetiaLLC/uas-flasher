@@ -14,6 +14,8 @@
 //
 //   --role master|rid|rf   which board's firmware to write
 //   --wipe                 also blank the settings partition
+//   --store                with --role master: also write the sensor firmware the release has for the master to
+//                          keep, as the box on the page's master card does (the page's question is answered yes)
 //   --usb-reset            say yes when the page asks to restart a master over USB
 //   --yes KIND[,KIND]      say yes to other questions: other-board, other-flash
 //   --python PATH          a Python that has pyserial (default: $PYTHON, then python3)
@@ -44,7 +46,7 @@ function args(argv) {
     const a = argv[i];
     if (!a.startsWith("--")) { out._.push(a); continue; }
     const key = a.slice(2);
-    if (["wipe", "usb-reset"].includes(key)) out[key] = true;
+    if (["wipe", "usb-reset", "store"].includes(key)) out[key] = true;
     else out[key] = argv[++i];
   }
   return out;
@@ -113,6 +115,18 @@ try {
     const data = new Uint8Array(readFileSync(join(SITE, p.file)));
     if ((await sha256(data)) !== p.sha256) throw new Error(`${p.file} does not match its SHA-256 in the catalog`);
     parts.push({ kind: p.kind, offset: p.offset, data });
+  }
+  if (opt.store) {
+    // The page's own fetchBoard, with its checks of what a master is given to keep. It fetches from its site: here the same paths are read from disk.
+    const { fetchBoard, storeOf } = await import(join(SITE, "js/catalog.js"));
+    if (opt.role !== "master" || !storeOf(board).length) throw new Error(`release ${release.tag} has no sensor firmware for a ${opt.role} to keep`);
+    globalThis.fetch = async (path) => {
+      const data = new Uint8Array(readFileSync(join(SITE, String(path))));
+      return { ok: true, status: 200, arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) };
+    };
+    const got = await fetchBoard(release, key, () => {}, "", { store: true });
+    parts.splice(0, parts.length, ...got.parts);
+    for (const k of storeOf(board)) say(`  to keep: ${BOARDS[k.role].noun} ${k.version} at 0x${k.offset.toString(16)}, ${k.size} bytes`);
   }
   say(`release ${release.tag} (${release.channel}): ${BOARDS[opt.role].noun} ${board.version} (${key}), ${parts.length} files, each matches its SHA-256`);
 

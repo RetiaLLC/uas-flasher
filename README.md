@@ -14,6 +14,17 @@ Add `?demo` to the address to try the page with pretend boards and nothing plugg
 | A sensor, through the master | The master's USB-C | The page hands the sensor's application to the master, which writes it over the two wires of the sensor link. Offered only when the master says it can, which no released master does yet |
 | A sensor, directly | That sensor's USB-C | The page sends the sensor's own loader command, writes, and leaves with the watchdog |
 
+## A master with its sensors' firmware
+
+A master of 0.14.0 or later keeps one firmware image for each sensor in its own flash and writes its sensors from them (`master/README.md` of the firmware's repository, "The store"). Where a release has such images, the master's card has a second box: **Also load the sensor firmware into the master**. With it ticked the page writes five files in one pass over the master's USB-C: the bootloader, the partition table, each sensor's image at the start of the partition the master's own table has for it (`fw_rid`, `fw_rf`), and the application last.
+
+- The sensors are not written in that pass. After its restart the master writes each sensor that runs another version than the image it holds, by itself, once. The page asks the master what its sensors run every few seconds and says so until each runs what the master holds.
+- **The master does not change a sensor's kind.** A unit whose two sensors both run Remote ID firmware stays that way; the page says so and stops waiting. The master has a command for it (`flash` with `force`), which the page does not send.
+- The page asks before it writes: which firmware the master will put onto the sensors, and the release's own word on which units it is for (`store_note` in `releases.config.json`).
+- A sensor that loses power while the master writes it is mended only through its own USB-C socket.
+
+> **State, 5 Dec 2026.** Measured that day on one carrier-board unit (master `14:C1:9F:6D:1E:08`, chip revision 1.2, a cell, no card) with `node tools/board_run.mjs flash --role master --release release-2026-12-03-beta --store`, which runs the page's code: the first 4 kB of both kept images had been overwritten with zeros beforehand, and the master then reported no kept firmware. The page's code wrote the five files in 26 s, each compared with the loader's MD5; esptool 4.13.0 then found all five identical to the files; the master said hello as 0.14.3-flip2 and reported both images again. The unit's sensor on port a ran Remote ID firmware where the RF sensor's belongs, so the master wrote nothing by itself; told to with `force`, it wrote the RF image from its store in 18 s and the port came up as the RF sensor. **Not done: the box ticked in Chrome with a real board** (in Chrome only with the pretend boards), and a sensor of the right kind and another version, which is what the master writes by itself.
+
 ## Checking a unit
 
 CHECK THE UNIT, with the master on the cable, says whether a finished unit is whole. It writes nothing and nothing transmits.
@@ -86,6 +97,7 @@ The catalog carries what the page needs and no more. A release's own notes are w
 - **fallback** is listed last in a neutral colour, also without a tick: the release to go back to if the recommended one gives trouble.
 - `borrow` lists another release's build of a sensor in this release too, so the recommended release holds every current build.
 - `alpha`, `beta`, `verified`, `untested` and `draft` still work; `beta`, `untested` and `draft` ask for a tick.
+- Under `boards`, keyed by the start of a build's file names (`master-0.14.3-flip2`): `notes` for the card, and `store_note`, the publisher's word on which units the sensor firmware for the master to keep is for. It is shown beside the box and in the question before the write.
 - A name under `pending` is listed as waiting until a release takes its channel.
 
 To see what one directory of files says of itself:
@@ -100,7 +112,8 @@ python3 scripts/build_catalog.py check releases/<tag>
 2. Three files a board, named `<role>-<version>-<anything>.bin` with `<role>` one of `master`, `rid`, `rf`: a bootloader, a partition table, an application. Which is which is read from the files.
 3. `SHA256SUMS-<role>.txt` beside them.
 4. Normal builds only.
-5. Optionally `release.json`, for what the files cannot say:
+5. Optionally the sensor firmware for the master to keep: `store-rid-<anything>.bin` and `store-rf-<anything>.bin`, each a sensor's application as its build leaves it, and `SHA256SUMS-store.txt`. One of each at most, and only beside one master build whose partition table has the partition for it.
+6. Optionally `release.json`, for what the files cannot say:
 
 ```json
 {
@@ -118,7 +131,7 @@ python3 scripts/build_catalog.py check releases/<tag>
 
 Read from the files and never typed by a person: the board an application is for (its project name), its version and build date, the flash settings, where the application goes (the partition table), and that nothing is cut short (the SHA-256 each image carries).
 
-Refused: files that do not match their sums; an application that is not one of the three projects, is not for the ESP32-C5, or does not fit its partition; a board with a file missing or doubled; and a master bench build, which writes the pairing passkey to its log and must not be handed out.
+Refused: files that do not match their sums; an application that is not one of the three projects, is not for the ESP32-C5, or does not fit its partition; a board with a file missing or doubled; a master bench build, which writes the pairing passkey to its log and must not be handed out; and firmware for the master to keep that is not that sensor's application, or that the master's partition table has no place for.
 
 ## The user guide
 
@@ -151,7 +164,7 @@ PYTHON=... node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role m
 PYTHON=... node tools/board_run.mjs flash --device /dev/cu.usbmodem1101 --role master --usb-reset
 ```
 
-`look` writes nothing. `flash` runs `site/js/direct.js` with esptool-js from `site/vendor/`, as the browser does, and writes the first release in the catalog. `--usb-reset` answers yes when the page asks whether to restart a new master over USB; `--yes other-board,other-flash` answers its other questions. Node has no serial ports, so `tools/serial_bridge.py` opens the device and `tools/node_serial.mjs` dresses it as Web Serial, with a board that leaves USB and comes back as a new port.
+`look` writes nothing. `flash` runs `site/js/direct.js` with esptool-js from `site/vendor/`, as the browser does, and writes the first release in the catalog. `--release TAG` writes another release, and `--store` adds the sensor firmware that release has for the master to keep, as the box on the master's card does. `--usb-reset` answers yes when the page asks whether to restart a new master over USB; `--yes other-board,other-flash` answers its other questions. Node has no serial ports, so `tools/serial_bridge.py` opens the device and `tools/node_serial.mjs` dresses it as Web Serial, with a board that leaves USB and comes back as a new port.
 
 ## Tests
 
@@ -167,6 +180,7 @@ Needs Node 20 or later and Python 3. About a minute.
 | `tests/image.test.mjs` | The checksums against Node's own; the sensor link's framing; the catalog's files against what the catalog says |
 | `tests/direct.test.mjs` | `direct.js` with esptool-js 0.7.1 against pretend boards, writing the real files of the release in the catalog: the master, both sensors, a silent board in its loader, the wrong board, two boards at once, a board that stays on USB. Every test checks that DTR and RTS were never changed |
 | `tests/through.test.mjs` | `north.js` against a pretend master |
+| `tests/store.test.mjs` | A master with its sensors' firmware: what the page fetches and refuses, the five files in a pretend master's flash with the settings kept and blanked, and what the page reads from a master's ports afterwards |
 | `tests/master_host.test.mjs` | `north.js` against the firmware repository's own master, built for a laptop, and its simulated sensors. Needs `UAS_TREE` and is skipped without it |
 
 `UAS_TREE` is a checkout or an export of the firmware's repository at a commit that has the master's sensor flasher:

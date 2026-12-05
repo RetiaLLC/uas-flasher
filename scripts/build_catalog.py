@@ -19,10 +19,14 @@ What a release has to be (issue 102 of the firmware's repository):
   is which is read from the files, never from their names.
 - SHA256SUMS-<role>.txt beside them.
 - Optionally release.json, for what the files cannot say (see README.md).
+- Optionally the sensor firmware a master keeps in its own flash, to write its
+  sensors from: store-rid-<version>.bin and store-rf-<version>.bin, each a
+  sensor's application as its build leaves it, with SHA256SUMS-store.txt.
 
 `build` refuses a release whose files do not match their sums, an application
 that is not one of the three projects or not for the ESP32-C5 or that does not
-fit its partition, and a master bench build. It never changes a file.
+fit its partition, a master bench build, and a stored sensor image that the
+master's partition table has no place for. It never changes a file.
 
 Standard library only. Python 3.9 or later.
 """
@@ -50,6 +54,11 @@ PROJECT_OF = {"master": "uas_detector_master", "rid": "c5_drone_detector", "rf":
 # carries this text; a normal build has no "bench" in it at all.
 BENCH_MARK = b"BENCH BUILD"
 NAME = re.compile(r"^(master|rid|rf)-(.+?)-[^-]+\.bin$")
+# What a master keeps of its sensors' firmware, and the partition of its own flash that holds it
+# (master/partitions.csv and master/README.md, "The store", of the firmware's repository).
+STORED = re.compile(r"^store-(rid|rf)-(.+)\.bin$")
+STORE_PARTITION = {"rid": "fw_rid", "rf": "fw_rf"}
+STORE_SUMS = "SHA256SUMS-store.txt"
 
 MODES = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}
 FREQS = {0: "40m", 1: "26m", 2: "20m", 15: "80m"}
@@ -168,7 +177,7 @@ def read_release(directory, need_sums=True):
             extra = json.load(f)
         if extra.get("schema") != 1:
             raise Refused("release.json has schema %r, and this build reads schema 1" % extra.get("schema"))
-    boards, notes = {}, []
+    boards, notes, tables = {}, [], {}
     for role in ROLES:
         mine = [n for n in names if NAME.match(n) and NAME.match(n).group(1) == role]
         if not mine:
@@ -254,9 +263,63 @@ def read_release(directory, need_sums=True):
             for k2 in ("settings", "notes", "reads_settings_from"):
                 if k2 in more:
                     boards[key][k2] = more[k2]
+            tables[key] = table["info"]["entries"]
     if not boards:
         raise Refused("no board's files were found: nothing is named <role>-<version>-<part>.bin")
+    stored = read_store(directory, names, boards, tables, need_sums)
+    if stored:
+        notes.append("the master can be given its sensors' firmware: %s" % ", ".join(
+            "%s %s at 0x%x" % (s["role"], s["version"], s["offset"]) for s in stored))
     return boards, notes
+
+
+def read_store(directory, names, boards, tables, need_sums=True):
+    """The sensor firmware a master keeps in its own flash, checked and put on the master's entry as `store`.
+
+    Each file is one sensor's application, written as it is to the start of the partition the master's own
+    table has for that sensor. The master reads it from there and writes its sensors with it."""
+    mine = [n for n in names if STORED.match(n)]
+    if not mine:
+        return []
+    masters = [key for key, b in boards.items() if b["role"] == "master"]
+    if len(masters) != 1:
+        raise Refused("%s is firmware for a master to keep, and this release has %d master builds: it takes one" % (mine[0], len(masters)))
+    sums = read_sums(os.path.join(directory, STORE_SUMS)) if STORE_SUMS in names else None
+    if sums is None and need_sums:
+        raise Refused("%s is missing: the sensor firmware for the master to keep cannot be checked" % STORE_SUMS)
+    stored = {}
+    for n in mine:
+        role = STORED.match(n).group(1)
+        if role in stored:
+            raise Refused("two files for the master to keep for %s: %s and %s" % (role, stored[role]["file"], n))
+        with open(os.path.join(directory, n), "rb") as f:
+            d = f.read()
+        sha = hashlib.sha256(d).hexdigest()
+        if sums is not None:
+            if n not in sums:
+                raise Refused("%s is not listed in %s" % (n, STORE_SUMS))
+            if sums[n] != sha:
+                raise Refused("%s does not match %s" % (n, STORE_SUMS))
+        info = read_image(d)
+        if info["problems"]:
+            raise Refused("%s: %s" % (n, "; ".join(info["problems"])))
+        if info["kind"] != "app":
+            raise Refused("%s is a %s: the master keeps a sensor's application and nothing else" % (n, info["kind"]))
+        if info["chip_id"] != CHIP_ESP32C5:
+            raise Refused("%s is for chip %d, not for the ESP32-C5 (23)" % (n, info["chip_id"]))
+        if info["project"] != PROJECT_OF[role]:
+            raise Refused("%s names itself %s, and the %s sensor takes %s" % (n, info["project"], role, PROJECT_OF[role]))
+        label = STORE_PARTITION[role]
+        slot = next((e for e in tables[masters[0]] if e["label"] == label and e["type"] == 1), None)
+        if not slot:
+            raise Refused("%s: this master's partition table has no %s partition, so it keeps no %s firmware" % (n, label, role))
+        if len(d) > slot["size"]:
+            raise Refused("%s is %d bytes and the master's %s partition holds %d" % (n, len(d), label, slot["size"]))
+        stored[role] = {"role": role, "kind": "store-" + role, "file": n, "offset": slot["offset"], "size": len(d),
+                        "room": slot["size"], "sha256": sha, "project": info["project"], "version": info["version"],
+                        "built": info["built"]}
+    boards[masters[0]]["store"] = sorted(stored.values(), key=lambda s: s["offset"])
+    return boards[masters[0]]["store"]
 
 
 def cmd_check(args):
@@ -271,6 +334,9 @@ def cmd_check(args):
         for p in b["parts"]:
             print("  0x%-6x %-16s %-44s %8d bytes  sha256 %s" % (p["offset"], p["kind"], p["file"], p["size"], p["sha256"][:16]))
         print("  application partition: 0x%x, %d bytes" % (b["app_slot"]["offset"], b["app_slot"]["size"]))
+        for p in b.get("store", []):
+            print("  0x%-6x %-16s %-44s %8d bytes  sha256 %s  (%s %s, kept by the master)" % (
+                p["offset"], p["kind"], p["file"], p["size"], p["sha256"][:16], p["project"], p["version"]))
     for n in notes:
         print("note: %s" % n)
     return 0
@@ -352,7 +418,7 @@ def cmd_build(args):
             shutil.rmtree(target)
         os.makedirs(target)
         for b in boards.values():
-            for p in b["parts"]:
+            for p in b["parts"] + b.get("store", []):
                 shutil.copyfile(os.path.join(directory, p["file"]), os.path.join(target, p["file"]))
                 p["file"] = "firmware/%s/%s" % (meta["tag"], p["file"])
         entry = {"tag": meta["tag"], "date": meta["date"], "channel": meta["channel"], "boards": boards,
@@ -368,7 +434,7 @@ def cmd_build(args):
             for name, more in (how.get("boards") or {}).items():
                 for b in boards.values():
                     if name == "%s-%s" % (b["role"], b["variant"]):
-                        for k2 in ("board_id", "hardware", "label", "notes"):
+                        for k2 in ("board_id", "hardware", "label", "notes", "store_note"):
                             if k2 in more:
                                 b[k2] = more[k2]
         if args.with_notes:

@@ -270,6 +270,7 @@ h2, h3, p { margin: 0; }
 .outcome[data-tone="amber"] { border: 1px solid #5c4500; background: #1c1500; }
 .outcome strong { font-weight: 700; }
 .outcome .mono { font-family: var(--mono); font-size: 0.84rem; color: var(--mid); overflow-wrap: anywhere; }
+.outcome .watch { white-space: pre-line; }
 .outcome ol, .outcome ul { margin: 0; padding-left: 20px; color: var(--mid); }
 .outcome li + li { margin-top: 4px; }
 .outcome .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "generated": "2026-12-03T05:56:07Z",
+ "generated": "2026-12-05T07:56:49Z",
  "releases": [
   {
    "tag": "release-2026-11-16-beta",
@@ -258,12 +258,40 @@
        "sha256": "eae5166f2c410f005410c6ec99668c82a401a021bfb83906bfc47cda0d8b58d0"
       }
      ],
+     "store": [
+      {
+       "role": "rid",
+       "kind": "store-rid",
+       "file": "firmware/release-2026-12-03-beta/store-rid-0.7.4-carrier.bin",
+       "offset": 4259840,
+       "size": 1309600,
+       "room": 2097152,
+       "sha256": "ab5e4cefd1f49ec185ecfe4e585fe9fb6b389ee384eaff43863a7e4915fb4199",
+       "project": "c5_drone_detector",
+       "version": "0.7.4",
+       "built": "Nov 29 2026 06:55:07"
+      },
+      {
+       "role": "rf",
+       "kind": "store-rf",
+       "file": "firmware/release-2026-12-03-beta/store-rf-6da55bc-xiao.bin",
+       "offset": 6356992,
+       "size": 751488,
+       "room": 2031616,
+       "sha256": "53225af7a58e0c90e24eb9635383ef9c0f22dd6583d77af3d71ea1bf897f60f8",
+       "project": "widscan58",
+       "version": "6da55bc",
+       "built": "Nov 15 2026 16:42:06"
+      }
+     ],
      "notes": [
       "FLIP SCREEN on the CAL screen turns the picture upside down and keeps it that way. This build starts out the other way up from Anubis 1.0.",
       "It can update a sensor through the master, and it holds the factory test.",
+      "With the box ticked, the master is also given Remote ID sensor 0.7.4 (the carrier board's build) and RF sensor 6da55bc to keep, and it then updates its sensors by itself. Tried on one unit on 5 Dec 2026 with this page's code run from a terminal, not yet from a browser.",
       "It is built from changes that aren't merged yet.",
       "If you have turned the screen with FLIP SCREEN and then flash Anubis 1.0 or Bastet 0.9, the unit can lose its settings and start from the defaults."
-     ]
+     ],
+     "store_note": "Only for a unit built on the carrier board. The Remote ID firmware is that board's build and doesn't suit a unit wired by hand."
     }
    },
    "missing": [
@@ -271,7 +299,7 @@
     "rf"
    ],
    "label": "Anubis beta of 3 Dec, flip screen",
-   "note": "Newer than Anubis 1.0 and little tested: it was flashed onto one unit on 3 Dec 2026 and has had no bench test. Master 0.14.3-flip2 only; the sensors keep the firmware they have. On a unit built on the carrier board the master has to switch the sensors' power on. This one does, and Anubis 1.0's doesn't."
+   "note": "Newer than Anubis 1.0 and little tested: it runs on a unit, as read back from one on 5 Dec 2026, and has had no bench test. Master 0.14.3-flip2. The sensors keep the firmware they have, unless you tick the box on the master's card that loads sensor firmware into the master: that is for units on the carrier board only. On a unit built on the carrier board the master has to switch the sensors' power on. This one does, and Anubis 1.0's doesn't."
   },
   {
    "tag": "release-2026-11-15",
